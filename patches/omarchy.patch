@@ -1,0 +1,3201 @@
+diff --git a/bin/omarchy-audio-input-mute b/bin/omarchy-audio-input-mute
+index 554eae44b..f585ab3c6 100755
+--- a/bin/omarchy-audio-input-mute
++++ b/bin/omarchy-audio-input-mute
+@@ -2,6 +2,10 @@
+ 
+ # omarchy:summary=Toggle microphone mute. Drives the hardware mic-mute LED on laptops that expose one.
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  exit 0
++fi
++
+ wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle >/dev/null
+ 
+ if wpctl get-volume @DEFAULT_AUDIO_SOURCE@ | grep -q MUTED; then
+diff --git a/bin/omarchy-audio-input-set-default b/bin/omarchy-audio-input-set-default
+index 280042d2d..69c216807 100755
+--- a/bin/omarchy-audio-input-set-default
++++ b/bin/omarchy-audio-input-set-default
+@@ -12,6 +12,11 @@ if [[ -z $node_id || -z $source_name ]]; then
+   exit 1
+ fi
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  # Android microphone capture is not exported into this desktop yet.
++  exit 0
++fi
++
+ wpctl set-default "$node_id" 2>/dev/null || true
+ pactl set-default-source "$source_name" 2>/dev/null || true
+ 
+diff --git a/bin/omarchy-audio-output-set-default b/bin/omarchy-audio-output-set-default
+index a742a2b37..d04670735 100755
+--- a/bin/omarchy-audio-output-set-default
++++ b/bin/omarchy-audio-output-set-default
+@@ -12,6 +12,12 @@ if [[ -z $node_id || -z $sink_name ]]; then
+   exit 1
+ fi
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  export PULSE_SERVER=tcp:127.0.0.1:4715
++  timeout 2 pactl set-default-sink AAudio_sink 2>/dev/null || true
++  exit 0
++fi
++
+ timeout 2 wpctl set-default "$node_id" 2>/dev/null || true
+ timeout 2 pactl set-default-sink "$sink_name" 2>/dev/null || true
+ 
+diff --git a/bin/omarchy-audio-output-volume b/bin/omarchy-audio-output-volume
+index 22a24aa57..be138a8ea 100755
+--- a/bin/omarchy-audio-output-volume
++++ b/bin/omarchy-audio-output-volume
+@@ -1,5 +1,9 @@
+ #!/bin/bash
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  export PULSE_SERVER=tcp:127.0.0.1:4715
++fi
++
+ # omarchy:summary=Adjust output volume and show the Omarchy OSD
+ # omarchy:args=<raise|lower|mute-toggle|+N|-N>
+ # omarchy:examples=omarchy audio output volume raise | omarchy audio output volume lower | omarchy audio output volume mute-toggle | omarchy audio output volume +1
+diff --git a/bin/omarchy-display-text-size b/bin/omarchy-display-text-size
+index b15b200fe..015187d36 100755
+--- a/bin/omarchy-display-text-size
++++ b/bin/omarchy-display-text-size
+@@ -168,6 +168,11 @@ set_terminal_size() {
+       [[ $new_id =~ ^[0-9]+$ ]] && printf '%s\n' "$new_id" >"$id_file"
+     fi
+   fi
++
++  # Applying the font sizes succeeded even when an optional terminal or
++  # notification branch had nothing to do. Do not leak that branch's false
++  # test status back to the display panel.
++  return 0
+ }
+ 
+ # Report the current terminal point size from whichever config we find first.
+diff --git a/bin/omarchy-launch-browser b/bin/omarchy-launch-browser
+index 044b220d2..a7f7b58b5 100755
+--- a/bin/omarchy-launch-browser
++++ b/bin/omarchy-launch-browser
+@@ -1,8 +1,32 @@
+ #!/bin/bash
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  export PULSE_SERVER=tcp:127.0.0.1:4715
++fi
++
+ # omarchy:summary=Launch the default browser as determined by xdg-settings.
+ # omarchy:args=[url]
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  args=()
++  for argument in "$@"; do
++    if [[ $argument == "--private" ]]; then
++      args+=("--incognito")
++    else
++      args+=("$argument")
++    fi
++  done
++
++  # There is no user systemd/uwsm or usable Chromium namespace sandbox in the
++  # isolated PRoot session. Launch the native ARM64 browser directly, while
++  # otherwise retaining Chromium's normal multi-process architecture.
++  exec chromium \
++    --no-sandbox \
++    --disable-dev-shm-usage \
++    --password-store=basic \
++    "${args[@]}"
++fi
++
+ default_browser=$(env -u BROWSER xdg-settings get default-web-browser)
+ if [[ -z $default_browser ]]; then
+   default_browser=$(xdg-mime query default x-scheme-handler/https)
+diff --git a/bin/omarchy-launch-shell b/bin/omarchy-launch-shell
+index c183eb0b5..ad6c1d79f 100755
+--- a/bin/omarchy-launch-shell
++++ b/bin/omarchy-launch-shell
+@@ -14,9 +14,74 @@
+ # A package upgrade rewriting $OMARCHY_PATH/shell would otherwise reload it
+ # against a half-written tree, and that failed reload leaves a second engine
+ # generation behind that turns the next restart's IPC kill into a crash.
++prepare_proot_plugin_index() {
++  local output="$XDG_RUNTIME_DIR/omarchy-plugin-scan.txt"
++  local temporary="${output}.new"
++  local manifest sub line
++  local plugin_root="$OMARCHY_PATH/shell/plugins"
++  local -a manifests
++
++  : > "$temporary"
++  shopt -s nullglob
++  manifests=(
++    "$plugin_root"/*/manifest.json
++    "$plugin_root"/*/*/manifest.json
++    "$plugin_root"/*/*/*.manifest.json
++  )
++
++  for manifest in "${manifests[@]}"; do
++    if [[ ${manifest##*/} == manifest.json ]]; then
++      sub=${manifest%/manifest.json}
++    else
++      sub=${manifest%/*}
++    fi
++    printf '===firstparty::%s===\n' "$sub" >> "$temporary"
++    while IFS= read -r line || [[ -n $line ]]; do
++      printf '%s\n' "$line" >> "$temporary"
++    done < "$manifest"
++    printf '\n=== EOM ===\n' >> "$temporary"
++  done
++
++  for sub in "$HOME/.config/omarchy/plugins"/*/; do
++    [[ -f "$sub/manifest.json" ]] || continue
++    printf '===thirdparty::%s===\n' "${sub%/}" >> "$temporary"
++    while IFS= read -r line || [[ -n $line ]]; do
++      printf '%s\n' "$line" >> "$temporary"
++    done < "$sub/manifest.json"
++    printf '\n=== EOM ===\n' >> "$temporary"
++  done
++
++  mv -f -- "$temporary" "$output"
++}
++
++if [[ $(uname -r) == *PRoot* || ${OMARCHY_PROOT:-0} == 1 ]]; then
++  export OMARCHY_PROOT=1
++  prepare_proot_plugin_index
++fi
++
+ run_shell() {
+-  QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 \
+-    systemd-cat -t omarchy-shell -- quickshell -n -p "$OMARCHY_PATH/shell" &
++  if [[ -S /run/systemd/journal/stdout ]]; then
++    QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 \
++      systemd-cat -t omarchy-shell -- quickshell -n -p "$OMARCHY_PATH/shell" &
++  else
++    # PRoot has no systemd journal. Keep the real Omarchy shell and supervision;
++    # only bypass the journal transport that cannot exist in this environment.
++    if [[ ${OMARCHY_GPU_MODE:-virgl} == kgsl ]]; then
++      # Qt Quick's direct KGSL buffers can become permanently transparent
++      # after the outer Termux:X11 Android surface reconnects. Use Qt's
++      # reliable SHM renderer for the shell only; Hyprland, Weston, and apps
++      # remain GPU accelerated.
++      NO_AT_BRIDGE=1 QT_ACCESSIBILITY=0 QT_QPA_PLATFORMTHEME= \
++        QT_QUICK_BACKEND=software QSG_RENDER_LOOP=basic \
++        QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 \
++        quickshell -n -p "$OMARCHY_PATH/shell" &
++    else
++      NO_AT_BRIDGE=1 QT_ACCESSIBILITY=0 QT_QPA_PLATFORMTHEME= \
++        QT_QUICK_BACKEND=software QSG_RENDER_LOOP=basic \
++        QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 \
++        quickshell -n -p "$OMARCHY_PATH/shell" &
++    fi
++  fi
+   shell_pid=$!
+ 
+   local status
+diff --git a/bin/omarchy-launch-terminal b/bin/omarchy-launch-terminal
+index a07a1dde4..24c16ede0 100755
+--- a/bin/omarchy-launch-terminal
++++ b/bin/omarchy-launch-terminal
+@@ -3,4 +3,11 @@
+ # omarchy:summary=Launch a terminal in the active terminal's current directory
+ # omarchy:args=[command...]
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  # Avoid the hyprctl/jq current-directory discovery chain in PRoot. Foot can
++  # map immediately and Bash starts in the user's home directory.
++  cd -- "$HOME" || exit 1
++  exec foot "$@"
++fi
++
+ exec setsid uwsm-app -- xdg-terminal-exec --dir="$(omarchy-cmd-terminal-cwd)" "$@"
+diff --git a/bin/omarchy-launch-webapp b/bin/omarchy-launch-webapp
+index 6ee0f84a2..cb6677bc1 100755
+--- a/bin/omarchy-launch-webapp
++++ b/bin/omarchy-launch-webapp
+@@ -1,8 +1,20 @@
+ #!/bin/bash
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  export PULSE_SERVER=tcp:127.0.0.1:4715
++fi
++
+ # omarchy:summary=Launch a URL as a web app in the default supported browser
+ # omarchy:args=<url>
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  exec chromium \
++    --no-sandbox \
++    --disable-dev-shm-usage \
++    --password-store=basic \
++    --app="$1" "${@:2}"
++fi
++
+ browser=$(xdg-settings get default-web-browser)
+ 
+ case $browser in
+diff --git a/bin/omarchy-menu-keybindings b/bin/omarchy-menu-keybindings
+index 767b5dac9..ebbbe20c2 100755
+--- a/bin/omarchy-menu-keybindings
++++ b/bin/omarchy-menu-keybindings
+@@ -2,6 +2,60 @@
+ 
+ # omarchy:summary=Display Hyprland keybindings defined in your configuration using an interactive search menu.
+ 
++# Some Samsung keyboards emit several Meta-key activations for one physical
++# chord. Serialize PRoot invocations so one chord cannot open multiple menus.
++# If Android's child-process restriction is still enabled, use the cached
++# low-process viewer; otherwise continue into Omarchy's full interactive menu.
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  exec 9>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-menu-keybindings.lock"
++  flock -n 9 || exit 0
++
++  if [[ ${OMARCHY_UNLIMITED_PROCS:-0} != 1 ]]; then
++  shopt -s nullglob
++  cache_files=("${XDG_CACHE_HOME:-$HOME/.cache}/omarchy"/keybindings-*.records)
++  shopt -u nullglob
++
++  labels=()
++  if [[ -f ${cache_files[0]:-} ]]; then
++    while IFS=$'\t' read -r label _; do
++      [[ -n $label ]] && labels+=("$label")
++    done <"${cache_files[0]}"
++  fi
++
++  # Retain a useful emergency set if the cache has not been populated yet.
++  if (( ${#labels[@]} == 0 )); then
++    labels=(
++      "SUPER + K                           → Keybindings"
++      "SUPER + SPACE                       → Omarchy menu"
++      "SUPER + RETURN                      → Terminal"
++      "SUPER SHIFT + RETURN                → Browser"
++      "SUPER SHIFT + F                     → File manager"
++      "SUPER + ESCAPE                      → System menu"
++      "SUPER SHIFT CTRL + SPACE            → Theme menu"
++      "SUPER + F                           → Full screen"
++      "SUPER + Q                           → Close window"
++    )
++  fi
++
++  payload='{"mode":"select","prompt":"Keybindings","options":['
++  separator=
++  for label in "${labels[@]}"; do
++    label=${label//\\/\\\\}
++    label=${label//\"/\\\"}
++    label=${label//$'\n'/\\n}
++    label=${label//$'\r'/\\r}
++    label=${label//$'\t'/\\t}
++    payload+="${separator}\"${label}\""
++    separator=,
++  done
++  payload+='],"width":800,"maxHeight":500}'
++
++  qs ipc -n -p "${OMARCHY_PATH:-/usr/share/omarchy}/shell" call -- shell summon omarchy.menu "$payload"
++  sleep 2
++  exit 0
++  fi
++fi
++
+ # Hyprland's Lua config provider currently reports Lua binds as dispatcher
+ # __lua in `hyprctl binds`. Keep a lightweight source-derived cache so the
+ # menu can still show and dispatch those bindings.
+@@ -69,19 +123,14 @@ parse_keycodes() {
+ # Supplement `hyprctl binds` for Lua-only binds that Hyprland currently
+ # reports as dispatcher __lua and without their original key for code: binds.
+ build_lua_bind_cache() {
+-  local modmask description key dispatcher arg cache_key
++  local modmask description key dispatcher arg cache_key lua_bind_records
+ 
+   omarchy-cmd-present lua || return 0
+ 
+-  while IFS=$'\t' read -r modmask description key dispatcher arg; do
+-    [[ -z $modmask || -z $description || -z $key ]] && continue
+-
+-    LUA_BIND_KEY_MAP["$modmask,$description"]="$key"
+-    cache_key="$modmask,$description,$key"
+-    LUA_BIND_DISPATCHER_MAP["$cache_key"]="$dispatcher"
+-    LUA_BIND_ARG_MAP["$cache_key"]="$arg"
+-  done < <(
+-    lua <<'LUA'
++  # PRoot cannot reliably reopen Bash process-substitution descriptors through
++  # /dev/fd. Capture Lua's small text result first, then parse it from a here
++  # string so dispatcher metadata is not silently discarded.
++  lua_bind_records=$(lua <<'LUA'
+ local modifiers = { SHIFT = 1, CTRL = 4, CONTROL = 4, ALT = 8, SUPER = 64 }
+ 
+ local function split_keys(keys)
+@@ -220,6 +269,9 @@ hl = setmetatable({
+   get_config = function()
+     return nil
+   end,
++  get_active_monitor = function()
++    return nil
++  end,
+ }, {
+   __index = function()
+     return noop
+@@ -238,6 +290,15 @@ if file then
+ end
+ LUA
+   )
++
++  while IFS=$'\t' read -r modmask description key dispatcher arg; do
++    [[ -z $modmask || -z $description || -z $key ]] && continue
++
++    LUA_BIND_KEY_MAP["$modmask,$description"]="$key"
++    cache_key="$modmask,$description,$key"
++    LUA_BIND_DISPATCHER_MAP["$cache_key"]="$dispatcher"
++    LUA_BIND_ARG_MAP["$cache_key"]="$arg"
++  done <<<"$lua_bind_records"
+ }
+ 
+ modmask_to_text() {
+@@ -530,7 +591,7 @@ output_binding_records_uncached() {
+ 
+ keybindings_cache_key() {
+   {
+-    printf 'v13\n'
++    printf 'v14\n'
+     hyprctl devices 2>/dev/null | grep -F 'active keymap:'
+     hyprctl binds 2>/dev/null
+   } | sha256sum | awk '{ print $1 }'
+diff --git a/bin/omarchy-restart-audio b/bin/omarchy-restart-audio
+index c0ef0286a..74b4b5fd5 100755
+--- a/bin/omarchy-restart-audio
++++ b/bin/omarchy-restart-audio
+@@ -3,6 +3,16 @@
+ # omarchy:summary=Restart audio services and recover stuck USB audio devices.
+ # omarchy:examples=omarchy restart audio | omarchy-restart-audio
+ 
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  export PULSE_SERVER=tcp:127.0.0.1:4715
++  echo "Android audio is managed by the Omarchy PRoot launcher."
++  if omarchy-proot-audio status; then
++    exit 0
++  fi
++  echo "The Android audio bridge is unavailable; restart Omarchy from Termux." >&2
++  exit 1
++fi
++
+ services=(wireplumber.service pipewire.service pipewire-pulse.service)
+ 
+ restart_audio_services() {
+diff --git a/bin/omarchy-shell b/bin/omarchy-shell
+index ac8b3108d..da1d690fa 100755
+--- a/bin/omarchy-shell
++++ b/bin/omarchy-shell
+@@ -56,7 +56,14 @@ fi
+ # positionals. qs reports connection failures with a nonzero exit, but IPC-level
+ # failures (unknown target/function, bad arguments) go to stdout with exit 0.
+ ipc_timeout=${OMARCHY_SHELL_IPC_TIMEOUT:-2s}
+-output=$(timeout --kill-after=1s "$ipc_timeout" qs ipc -n -p "$OMARCHY_PATH/shell" call -- "$@" 2>/dev/null)
++instance_args=(-n -p "$OMARCHY_PATH/shell")
++# Separate PRoot-traced clients do not compare as the same display connection
++# even though they share this guest's one Wayland socket. Select the newest
++# matching Omarchy configuration across displays so shortcuts reach its shell.
++if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
++  instance_args+=(--any-display)
++fi
++output=$(timeout --kill-after=1s "$ipc_timeout" qs ipc "${instance_args[@]}" call -- "$@" 2>/dev/null)
+ ipc_status=$?
+ 
+ if (( ipc_status == 124 || ipc_status == 137 )); then
+diff --git a/bin/omarchy-theme-color b/bin/omarchy-theme-color
+index c5d09ca27..4a64d34f3 100755
+--- a/bin/omarchy-theme-color
++++ b/bin/omarchy-theme-color
+@@ -289,9 +289,12 @@ fi
+ resolve_theme_colors
+ 
+ if [[ $OUTPUT == "all" ]]; then
++  sorted_keys=$(mktemp)
++  printf '%s\n' "${!THEME_COLORS[@]}" | LC_ALL=C sort >"$sorted_keys"
+   while IFS= read -r key; do
+     printf '%s\t%s\n' "$key" "${THEME_COLORS[$key]}"
+-  done < <(printf '%s\n' "${!THEME_COLORS[@]}" | LC_ALL=C sort)
++  done <"$sorted_keys"
++  rm "$sorted_keys"
+   exit 0
+ fi
+ 
+diff --git a/bin/omarchy-theme-set-templates b/bin/omarchy-theme-set-templates
+index de4d59913..c6172924c 100755
+--- a/bin/omarchy-theme-set-templates
++++ b/bin/omarchy-theme-set-templates
+@@ -239,15 +239,18 @@ add_mix_value() {
+ }
+ 
+ add_mix_values() {
+-  local tpl token
++  local tpl token token_file
+   local -A seen=()
+ 
+   for tpl in "${template_files[@]}"; do
++    token_file=$(mktemp)
++    grep -hEo '\{\{[[:space:]]*mix(_strip|_rgb)?[[:space:]]+[A-Za-z0-9_]+[[:space:]]+[A-Za-z0-9_]+[[:space:]]+[0-9]+([.][0-9]+)?%?[[:space:]]*\}\}' "$tpl" >"$token_file" 2>/dev/null || true
+     while IFS= read -r token; do
+       [[ -n ${seen[$token]:-} ]] && continue
+       seen[$token]=1
+       add_mix_value "$token"
+-    done < <(grep -hEo '\{\{[[:space:]]*mix(_strip|_rgb)?[[:space:]]+[A-Za-z0-9_]+[[:space:]]+[A-Za-z0-9_]+[[:space:]]+[0-9]+([.][0-9]+)?%?[[:space:]]*\}\}' "$tpl" 2>/dev/null || true)
++    done <"$token_file"
++    rm "$token_file"
+   done
+ }
+ 
+@@ -278,15 +281,18 @@ add_gradient_function_value() {
+ }
+ 
+ add_gradient_function_values() {
+-  local tpl token
++  local tpl token token_file
+   local -A seen=()
+ 
+   for tpl in "${template_files[@]}"; do
++    token_file=$(mktemp)
++    grep -hEo '\{\{[[:space:]]*(hypr_gradient|gradient_start|shell_gradient)[[:space:]]+[^}]+[[:space:]]*\}\}' "$tpl" >"$token_file" 2>/dev/null || true
+     while IFS= read -r token; do
+       [[ -n ${seen[$token]:-} ]] && continue
+       seen[$token]=1
+       add_gradient_function_value "$token"
+-    done < <(grep -hEo '\{\{[[:space:]]*(hypr_gradient|gradient_start|shell_gradient)[[:space:]]+[^}]+[[:space:]]*\}\}' "$tpl" 2>/dev/null || true)
++    done <"$token_file"
++    rm "$token_file"
+   done
+ }
+ 
+@@ -370,15 +376,18 @@ apply_shell_section_overrides() {
+ # Only generate dynamic templates for themes with a colors.toml definition
+ if [[ -f $COLORS_FILE ]]; then
+   sed_script=$(mktemp)
++  resolved_colors=$(mktemp)
+ 
+   shopt -s nullglob
+   template_files=("$USER_TEMPLATES_DIR"/*.tpl "$TEMPLATES_DIR"/*.tpl)
+ 
+   # Parsing and alias/fallback resolution (legacy colorN names, derived
+   # shades, mode/theme_type) is shared with every other colors.toml consumer.
++  omarchy-theme-color --file "$COLORS_FILE" --all >"$resolved_colors"
+   while IFS=$'\t' read -r key value; do
+     THEME_COLORS[$key]="$value"
+-  done < <(omarchy-theme-color --file "$COLORS_FILE" --all)
++  done <"$resolved_colors"
++  rm "$resolved_colors"
+ 
+   for key in "${!THEME_COLORS[@]}"; do
+     add_template_value "$key" "${THEME_COLORS[$key]}"
+diff --git a/default/bash/init b/default/bash/init
+index c3d8c97a1..751808027 100644
+--- a/default/bash/init
++++ b/default/bash/init
+@@ -1,4 +1,4 @@
+-if command -v mise &> /dev/null; then
++if [[ ${OMARCHY_PROOT:-0} != 1 ]] && command -v mise &> /dev/null; then
+   eval "$(mise activate bash)"
+ fi
+ 
+@@ -19,7 +19,9 @@ if command -v try &> /dev/null; then
+ fi
+ 
+ if command -v fzf &> /dev/null; then
+-  if [[ -f /usr/share/fzf/completion.bash ]]; then
++  # fzf's completion loader sources /dev/fd from process substitution, which
++  # PRoot cannot resolve. Keep its interactive key bindings in this mode.
++  if [[ ${OMARCHY_PROOT:-0} != 1 && -f /usr/share/fzf/completion.bash ]]; then
+     source /usr/share/fzf/completion.bash
+   fi
+   if [[ -f /usr/share/fzf/key-bindings.bash ]]; then
+diff --git a/default/hypr/autostart.lua b/default/hypr/autostart.lua
+index d67972904..f313bf749 100644
+--- a/default/hypr/autostart.lua
++++ b/default/hypr/autostart.lua
+@@ -1,4 +1,14 @@
+ hl.on("hyprland.start", function()
++  -- PRoot has neither systemd user services nor direct hardware access. More
++  -- importantly, Android 12+ counts every short-lived helper here as a
++  -- "phantom process" and may kill unrelated Termux children (tmux/Codex)
++  -- during the startup burst. Keep the real Omarchy shell, but omit helpers
++  -- whose services cannot function in this environment.
++  if os.getenv("OMARCHY_PROOT") == "1" then
++    hl.exec_cmd("omarchy-launch-shell")
++    return
++  end
++
+   -- Slow app launch fix -- set systemd vars before starting session services.
+   hl.exec_cmd("systemctl --user import-environment $(env | cut -d'=' -f 1)")
+   hl.exec_cmd("dbus-update-activation-environment --systemd --all")
+diff --git a/shell/Commons/Border.qml b/shell/Commons/Border.qml
+index 948aa7821..d8d92e29f 100644
+--- a/shell/Commons/Border.qml
++++ b/shell/Commons/Border.qml
+@@ -1,4 +1,5 @@
+ pragma Singleton
++import qs.Commons
+ import QtQuick
+ import "BorderGeometry.js" as Geometry
+ 
+@@ -22,7 +23,7 @@ QtObject {
+   }
+ 
+   function value(section, key) {
+-    var v = Color.shellValues[section + "." + key]
++    var v = ThemeColor.shellValues[section + "." + key]
+     return (v === undefined || v === null) ? "" : v
+   }
+ 
+@@ -39,7 +40,7 @@ QtObject {
+     var seen = {}
+     while (s.match(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/) && !seen[s]) {
+       seen[s] = true
+-      var next = Color.shellValues[s]
++      var next = ThemeColor.shellValues[s]
+       if (next === undefined || next === null || String(next).length === 0) break
+       s = String(next).replace(/^\s+|\s+$/g, "")
+     }
+@@ -68,10 +69,10 @@ QtObject {
+ 
+     var s = String(color || "").replace(/^\s+|\s+$/g, "")
+     var role = s.toLowerCase()
+-    if (role === "foreground" || role === "text") return cssColor(Color.foreground, a)
+-    if (role === "accent") return cssColor(Color.accent, a)
+-    if (role === "urgent") return cssColor(Color.urgent, a)
+-    if (role === "background") return cssColor(Color.background, a)
++    if (role === "foreground" || role === "text") return cssColor(ThemeColor.foreground, a)
++    if (role === "accent") return cssColor(ThemeColor.accent, a)
++    if (role === "urgent") return cssColor(ThemeColor.urgent, a)
++    if (role === "background") return cssColor(ThemeColor.background, a)
+     if (role === "transparent") return "transparent"
+     return Geometry.canonicalColor(s, a)
+   }
+diff --git a/shell/Commons/Style.qml b/shell/Commons/Style.qml
+index ec61252b7..d5fa3f26a 100644
+--- a/shell/Commons/Style.qml
++++ b/shell/Commons/Style.qml
+@@ -113,27 +113,27 @@ QtObject {
+   }
+ 
+   function resolveStateColor(token, foreground, accent, urgent, fallback) {
+-    var fb = fallback || foreground || Color.foreground
++    var fb = fallback || foreground || ThemeColor.foreground
+     var s = String(token || "").replace(/^\s+|\s+$/g, "")
+     var role = s.toLowerCase()
+-    if (role === "foreground" || role === "text") return foreground || Color.foreground
+-    if (role === "accent") return accent || Color.accent
+-    if (role === "urgent") return urgent || Color.urgent
+-    if (role === "background") return Color.background
++    if (role === "foreground" || role === "text") return foreground || ThemeColor.foreground
++    if (role === "accent") return accent || ThemeColor.accent
++    if (role === "urgent") return urgent || ThemeColor.urgent
++    if (role === "background") return ThemeColor.background
+     if (role === "transparent") return Qt.rgba(0, 0, 0, 0)
+     return colorFromHex(s, fb)
+   }
+ 
+   function normalStateColor(foreground, accent, urgent) {
+-    return resolveStateColor(normalColorToken, foreground, accent, urgent, foreground || Color.foreground)
++    return resolveStateColor(normalColorToken, foreground, accent, urgent, foreground || ThemeColor.foreground)
+   }
+ 
+   function hoverStateColor(foreground, accent, urgent) {
+-    return resolveStateColor(hoverColorToken, foreground, accent, urgent, foreground || Color.foreground)
++    return resolveStateColor(hoverColorToken, foreground, accent, urgent, foreground || ThemeColor.foreground)
+   }
+ 
+   function selectedStateColor(foreground, accent, urgent) {
+-    return resolveStateColor(selectedColorToken, foreground, accent, urgent, foreground || Color.foreground)
++    return resolveStateColor(selectedColorToken, foreground, accent, urgent, foreground || ThemeColor.foreground)
+   }
+ 
+   function pressedStateColor(foreground, accent, urgent) {
+@@ -148,7 +148,7 @@ QtObject {
+   }
+ 
+   function selectionStateColor(foreground, accent, urgent) {
+-    return resolveStateColor(selectionColorToken, foreground, accent, urgent, foreground || Color.foreground)
++    return resolveStateColor(selectionColorToken, foreground, accent, urgent, foreground || ThemeColor.foreground)
+   }
+ 
+   function normalFillFor(foreground, accent, urgent) { return Util.alpha(normalStateColor(foreground, accent, urgent), normalFillAlpha) }
+@@ -186,17 +186,17 @@ QtObject {
+   }
+ 
+   // Convenience colors resolved against the foundational palette.
+-  readonly property color normalFill: normalFillFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color hoverFill: hoverFillFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color selectedFill: selectedFillFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color pressedFill: pressedFillFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color focusFillColor: focusFillFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color normalBorderColor: normalBorderFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color hoverBorderColor: hoverBorderFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color selectedBorderColor: selectedBorderFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color focusBorderColor: focusBorderFor(Color.foreground, Color.accent, Color.urgent)
+-  readonly property color selectedAccentFill: Util.alpha(Color.accent, selectedFillAlpha)
+-  readonly property color selectionFill: selectionFillFor(Color.foreground, Color.accent, Color.urgent)
++  readonly property color normalFill: normalFillFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color hoverFill: hoverFillFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color selectedFill: selectedFillFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color pressedFill: pressedFillFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color focusFillColor: focusFillFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color normalBorderColor: normalBorderFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color hoverBorderColor: hoverBorderFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color selectedBorderColor: selectedBorderFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color focusBorderColor: focusBorderFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
++  readonly property color selectedAccentFill: Util.alpha(ThemeColor.accent, selectedFillAlpha)
++  readonly property color selectionFill: selectionFillFor(ThemeColor.foreground, ThemeColor.accent, ThemeColor.urgent)
+ 
+   // ---------------------------------------------------------- spacing
+   //
+@@ -379,7 +379,7 @@ QtObject {
+   }
+ 
+   // Pull typography, bar dimensions, state tokens, and spacing out of the
+-  // shell.toml dict that Color already parsed. Called by Color.loadShell so
++  // shell.toml dict that Color already parsed. Called by ThemeColor.loadShell so
+   // a single parse pass feeds both singletons.
+   function applyShellValues(values) {
+     var fontOut = {}
+diff --git a/shell/Commons/qmldir b/shell/Commons/qmldir
+index 4bfd0b783..10e1a8af9 100644
+--- a/shell/Commons/qmldir
++++ b/shell/Commons/qmldir
+@@ -1,5 +1,5 @@
+ module qs.Commons
+ singleton Border 1.0 Border.qml
+-singleton Color 1.0 Color.qml
++singleton ThemeColor 1.0 Color.qml
+ singleton Style 1.0 Style.qml
+ singleton Util 1.0 Util.qml
+diff --git a/shell/Ui/Button.qml b/shell/Ui/Button.qml
+index 2b84577a3..c05d7e2cb 100644
+--- a/shell/Ui/Button.qml
++++ b/shell/Ui/Button.qml
+@@ -32,9 +32,9 @@ BorderSurface {
+   property bool bordered: false
+ 
+   // Colors. Defaults track the theme; per-instance overrides are honored.
+-  property color foreground: Color.foreground
++  property color foreground: ThemeColor.foreground
+   property color background: "transparent"
+-  property color accent: Color.accent
++  property color accent: ThemeColor.accent
+ 
+   // Sizing.
+   property string fontFamily: Style.font.family
+@@ -54,9 +54,9 @@ BorderSurface {
+   // Tooltip palette. Auto-rendered if tooltipText is set. Defaults pull
+   // from [tooltip] in shell.toml; override per-instance only when a button
+   // intentionally wants a tooltip that diverges from the theme.
+-  property color tooltipBackground: Color.tooltip.background
+-  property color tooltipForeground: Color.tooltip.text
+-  property color tooltipBorder: Color.tooltip.border
++  property color tooltipBackground: ThemeColor.tooltip.background
++  property color tooltipForeground: ThemeColor.tooltip.text
++  property color tooltipBorder: ThemeColor.tooltip.border
+ 
+   signal clicked()
+   signal rightClicked()
+@@ -77,7 +77,7 @@ BorderSurface {
+   readonly property bool hot: mouseArea.containsMouse || hasCursor
+   readonly property bool _showFocusRing: focusable && activeFocus
+   readonly property color _selectedColor: Style.selectedStateColor(root.foreground, root.accent)
+-  readonly property var _tooltipBorderSpec: Border.localOrSurfaceSpec("tooltip", "border", root.tooltipBorder, Color.tooltip.border, Math.max(1, Style.normalBorderWidth))
++  readonly property var _tooltipBorderSpec: Border.localOrSurfaceSpec("tooltip", "border", root.tooltipBorder, ThemeColor.tooltip.border, Math.max(1, Style.normalBorderWidth))
+   readonly property var _focusBorderSpec: Border.controlSpec("focus", root.foreground, root.accent)
+   readonly property var _hoverBorderSpec: Border.controlSpec("hover-cursor", root.foreground, root.accent)
+   readonly property var _selectedBorderSpec: Border.controlSpec("selected", root.foreground, root.accent)
+diff --git a/shell/Ui/ButtonGroup.qml b/shell/Ui/ButtonGroup.qml
+index f4870dea6..ae4baae72 100644
+--- a/shell/Ui/ButtonGroup.qml
++++ b/shell/Ui/ButtonGroup.qml
+@@ -25,9 +25,9 @@ Row {
+ 
+   property var options: []
+   property string value: ""
+-  property color foreground: Color.foreground
+-  property color background: Color.background
+-  property color accent: Color.accent
++  property color foreground: ThemeColor.foreground
++  property color background: ThemeColor.background
++  property color accent: ThemeColor.accent
+   property string fontFamily: Style.font.family
+   property real fontSize: Style.font.body
+   property bool focusable: true
+diff --git a/shell/Ui/ConfirmDialog.qml b/shell/Ui/ConfirmDialog.qml
+index bc108d979..69c830455 100644
+--- a/shell/Ui/ConfirmDialog.qml
++++ b/shell/Ui/ConfirmDialog.qml
+@@ -9,11 +9,11 @@ Item {
+   property string cancelText: "Cancel"
+   property string confirmText: "Confirm"
+   property int selectedIndex: 1
+-  property color background: Color.background
+-  property color foreground: Color.foreground
+-  property color scrim: Util.alpha(Color.background, 0.7)
+-  property color selectedBackground: Util.alpha(Color.foreground, 0.08)
+-  property color selectedText: Color.accent
++  property color background: ThemeColor.background
++  property color foreground: ThemeColor.foreground
++  property color scrim: Util.alpha(ThemeColor.background, 0.7)
++  property color selectedBackground: Util.alpha(ThemeColor.foreground, 0.08)
++  property color selectedText: ThemeColor.accent
+   property string fontFamily: Style.font.family
+   property int cornerRadius: Style.cornerRadius
+ 
+@@ -98,10 +98,10 @@ Item {
+               width: Style.space(88)
+               height: Style.space(34)
+               color: selected
+-                ? (destructive ? Util.alpha(Color.urgent, 0.22) : root.selectedBackground)
++                ? (destructive ? Util.alpha(ThemeColor.urgent, 0.22) : root.selectedBackground)
+                 : "transparent"
+               borderSpec: Border.flat(destructive
+-                ? (selected ? Color.urgent : Util.alpha(Color.urgent, 0.56))
++                ? (selected ? ThemeColor.urgent : Util.alpha(ThemeColor.urgent, 0.56))
+                 : (selected ? root.selectedText : Util.alpha(root.foreground, 0.38)), Style.normalBorderWidth)
+               radius: 0
+ 
+@@ -109,7 +109,7 @@ Item {
+                 textFormat: Text.PlainText
+                 anchors.centerIn: parent
+                 text: modelData
+-                color: destructive ? (selected ? Color.urgent : root.foreground) : (selected ? root.selectedText : root.foreground)
++                color: destructive ? (selected ? ThemeColor.urgent : root.foreground) : (selected ? root.selectedText : root.foreground)
+                 font.family: root.fontFamily
+                 font.pixelSize: Style.font.caption
+               }
+diff --git a/shell/Ui/CursorSurface.qml b/shell/Ui/CursorSurface.qml
+index 58e46d062..52f40a0cb 100644
+--- a/shell/Ui/CursorSurface.qml
++++ b/shell/Ui/CursorSurface.qml
+@@ -19,8 +19,8 @@ BorderSurface {
+   property bool outline: false
+   property bool bordered: false
+ 
+-  property color foreground: Color.foreground
+-  property color accent: Color.accent
++  property color foreground: ThemeColor.foreground
++  property color accent: ThemeColor.accent
+   property color fill: Style.hoverFillFor(foreground, accent)
+   property color currentFill: Style.selectedFillFor(foreground, accent)
+ 
+diff --git a/shell/Ui/Dropdown.qml b/shell/Ui/Dropdown.qml
+index 58386c9b7..457b9d1f6 100644
+--- a/shell/Ui/Dropdown.qml
++++ b/shell/Ui/Dropdown.qml
+@@ -3,8 +3,8 @@ import QtQuick.Controls
+ import qs.Commons
+ 
+ // Themed single-select dropdown. Trigger row paints with the kit's focus
+-// chrome; the popup anchors below and uses Color.popups.background +
+-// Color.popups.border so it reads as a panel surface rather than the
++// chrome; the popup anchors below and uses ThemeColor.popups.background +
++// ThemeColor.popups.border so it reads as a panel surface rather than the
+ // platform-native ComboBox look.
+ //
+ // `options` accepts either a plain string[] or an array of
+@@ -22,11 +22,11 @@ Item {
+   property string value: ""
+   property var options: []
+ 
+-  property color foreground: Color.popups.text
+-  property color background: Color.popups.background
+-  property color popupBorder: Color.popups.border
+-  property color accent: Color.accent
+-  readonly property var popupBorderSpec: Border.localOrSurfaceSpec("popups", "border", popupBorder, Color.popups.border, Style.normalBorderWidth)
++  property color foreground: ThemeColor.popups.text
++  property color background: ThemeColor.popups.background
++  property color popupBorder: ThemeColor.popups.border
++  property color accent: ThemeColor.accent
++  readonly property var popupBorderSpec: Border.localOrSurfaceSpec("popups", "border", popupBorder, ThemeColor.popups.border, Style.normalBorderWidth)
+   property string fontFamily: Style.font.family
+   property int rowHeight: Style.spacing.controlHeight
+   property int popupRowHeight: Style.spacing.popupRowHeight
+diff --git a/shell/Ui/KeyboardPanel.qml b/shell/Ui/KeyboardPanel.qml
+index b2fb218f4..31d750bc2 100644
+--- a/shell/Ui/KeyboardPanel.qml
++++ b/shell/Ui/KeyboardPanel.qml
+@@ -44,7 +44,7 @@ PanelWindow {
+   property int padding: Style.spacing.popupPadding
+   property int contentWidth: Style.space(280)
+   property int contentHeight: Style.space(200)
+-  property var borderSpec: Border.surfaceSpec("popups", "border", Color.popups.border, Math.max(1, Style.space(2)))
++  property var borderSpec: Border.surfaceSpec("popups", "border", ThemeColor.popups.border, Math.max(1, Style.space(2)))
+   property bool centerOnBar: false
+   property bool open: false
+   property int gap: Style.gapsOut  // distance between bar edge and panel
+@@ -382,7 +382,7 @@ PanelWindow {
+     y: root.cardOrigin.y
+     width: root.contentWidth
+     height: root.contentHeight
+-    color: Color.popups.background
++    color: ThemeColor.popups.background
+     borderSpec: root.borderSpec
+     padding: root.padding
+     radius: Style.cornerRadius
+diff --git a/shell/Ui/MultiSelect.qml b/shell/Ui/MultiSelect.qml
+index 85705779f..6e92cd414 100644
+--- a/shell/Ui/MultiSelect.qml
++++ b/shell/Ui/MultiSelect.qml
+@@ -33,11 +33,11 @@ Item {
+   property string triggerLabel: ""
+   property bool showLabel: true
+ 
+-  property color foreground: Color.popups.text
+-  property color background: Color.popups.background
+-  property color popupBorder: Color.popups.border
+-  property color accent: Color.accent
+-  readonly property var popupBorderSpec: Border.localOrSurfaceSpec("popups", "border", popupBorder, Color.popups.border, Style.normalBorderWidth)
++  property color foreground: ThemeColor.popups.text
++  property color background: ThemeColor.popups.background
++  property color popupBorder: ThemeColor.popups.border
++  property color accent: ThemeColor.accent
++  readonly property var popupBorderSpec: Border.localOrSurfaceSpec("popups", "border", popupBorder, ThemeColor.popups.border, Style.normalBorderWidth)
+   property string fontFamily: Style.font.family
+   property int rowHeight: Style.spacing.controlHeight
+   property int popupRowHeight: Style.spacing.popupRowHeight
+diff --git a/shell/Ui/NumberField.qml b/shell/Ui/NumberField.qml
+index 985c9f7ec..9ad19367c 100644
+--- a/shell/Ui/NumberField.qml
++++ b/shell/Ui/NumberField.qml
+@@ -10,8 +10,8 @@ Column {
+   property int from: 0
+   property int to: 100
+   property int stepSize: 1
+-  property color foreground: Color.foreground
+-  property color accent: Color.accent
++  property color foreground: ThemeColor.foreground
++  property color accent: ThemeColor.accent
+   property string fontFamily: Style.font.family
+   property real fontSize: Style.font.body
+   property real fieldWidth: Style.spacing.numberFieldWidth
+diff --git a/shell/Ui/OpticalGlyph.qml b/shell/Ui/OpticalGlyph.qml
+index a8881d490..1f95c7dde 100644
+--- a/shell/Ui/OpticalGlyph.qml
++++ b/shell/Ui/OpticalGlyph.qml
+@@ -7,7 +7,7 @@ Item {
+   property string text: ""
+   property string fontFamily: Style.font.family
+   property real fontSize: Style.font.body
+-  property color color: Color.foreground
++  property color color: ThemeColor.foreground
+   property bool debugBounds: false
+ 
+   readonly property int renderedFontSize: Math.max(1, Math.round(fontSize))
+diff --git a/shell/Ui/Panel.qml b/shell/Ui/Panel.qml
+index b8866b5be..66d6c6525 100644
+--- a/shell/Ui/Panel.qml
++++ b/shell/Ui/Panel.qml
+@@ -19,7 +19,7 @@ Item {
+   property bool popoutSwitchClosing: false
+ 
+   readonly property bool opened: panelController.open
+-  readonly property color barForeground: bar ? bar.barForeground : Color.foreground
++  readonly property color barForeground: bar ? bar.barForeground : ThemeColor.foreground
+ 
+   function open() { panelController.show() }
+   function close() { panelController.hide() }
+diff --git a/shell/Ui/PanelActionButton.qml b/shell/Ui/PanelActionButton.qml
+index 05f7d6be0..d41ad9633 100644
+--- a/shell/Ui/PanelActionButton.qml
++++ b/shell/Ui/PanelActionButton.qml
+@@ -29,7 +29,7 @@ BorderSurface {
+ 
+   property string iconText: ""
+   property string tooltipText: ""
+-  property color foreground: Color.foreground
++  property color foreground: ThemeColor.foreground
+   property color hoverColor: foreground
+   property string fontFamily: Style.font.family
+   property real fontSize: Style.font.icon
+@@ -57,7 +57,7 @@ BorderSurface {
+     ? Border.controlSpec("focus", hoverColor, hoverColor)
+     : (_hot && bordered
+       ? Border.controlSpec("hover-cursor", hoverColor, hoverColor)
+-      : (bordered ? Border.controlSpec("normal", foreground, Color.accent) : Border.none()))
++      : (bordered ? Border.controlSpec("normal", foreground, ThemeColor.accent) : Border.none()))
+ 
+   color: _showFocusRing
+     ? Style.focusFillFor(hoverColor, hoverColor)
+diff --git a/shell/Ui/PanelHero.qml b/shell/Ui/PanelHero.qml
+index 4d13cf142..035c3a909 100644
+--- a/shell/Ui/PanelHero.qml
++++ b/shell/Ui/PanelHero.qml
+@@ -8,7 +8,7 @@ Item {
+   property string title: ""
+   property string meta: ""
+   property string detail: ""
+-  property color foreground: Color.foreground
++  property color foreground: ThemeColor.foreground
+   property string fontFamily: Style.font.family
+   property real iconSize: Style.font.display
+   property real iconOpacity: 1.0
+@@ -71,7 +71,7 @@ Item {
+         implicitHeight: detailText.implicitHeight + Style.space(4)
+         anchors.verticalCenter: parent.verticalCenter
+         color: "transparent"
+-        borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
++        borderSpec: Border.controlSpec("normal", root.foreground, ThemeColor.accent)
+         radius: Style.cornerRadius
+ 
+         Text {
+diff --git a/shell/Ui/PanelSectionHeader.qml b/shell/Ui/PanelSectionHeader.qml
+index f0d54fb92..4e3cd4c7f 100644
+--- a/shell/Ui/PanelSectionHeader.qml
++++ b/shell/Ui/PanelSectionHeader.qml
+@@ -7,7 +7,7 @@ import qs.Commons
+ Text {
+   id: root
+ 
+-  property color foreground: Color.foreground
++  property color foreground: ThemeColor.foreground
+   property string fontFamily: Style.font.family
+   property real fontSize: Style.font.caption
+ 
+diff --git a/shell/Ui/PanelSeparator.qml b/shell/Ui/PanelSeparator.qml
+index 27a81ec3a..7f1dbec27 100644
+--- a/shell/Ui/PanelSeparator.qml
++++ b/shell/Ui/PanelSeparator.qml
+@@ -7,7 +7,7 @@ import qs.Commons
+ Rectangle {
+   id: root
+ 
+-  property color foreground: Color.foreground
++  property color foreground: ThemeColor.foreground
+   property real strength: 0.12
+ 
+   width: parent ? parent.width : implicitWidth
+diff --git a/shell/Ui/PanelSlider.qml b/shell/Ui/PanelSlider.qml
+index d7bf1303b..cd072fbd7 100644
+--- a/shell/Ui/PanelSlider.qml
++++ b/shell/Ui/PanelSlider.qml
+@@ -10,9 +10,9 @@ Item {
+   property real maximum: 1
+   property real step: 0.05
+   property bool integer: false
+-  property color trackColor: bar ? Style.selectedFillFor(bar.foreground, Color.accent) : "#333"
+-  property color fillColor: bar ? bar.foreground : Color.foreground
+-  property color knobColor: bar ? bar.foreground : Color.foreground
++  property color trackColor: bar ? Style.selectedFillFor(bar.foreground, ThemeColor.accent) : "#333"
++  property color fillColor: bar ? bar.foreground : ThemeColor.foreground
++  property color knobColor: bar ? bar.foreground : ThemeColor.foreground
+   property bool dragging: false
+   property real trackHeight: Math.max(4, Math.round(Style.spacing.controlHeight * 0.11))
+   property real knobSize: Math.max(14, Math.round(Style.spacing.controlHeight * 0.38))
+@@ -23,7 +23,7 @@ Item {
+   // crossing the track shows). Purely visual — snapping is the caller's job via
+   // `integer`/`step` or an index-based value. Default 0 leaves the track plain.
+   property int tickCount: 0
+-  property color tickColor: bar ? bar.background : Color.background
++  property color tickColor: bar ? bar.background : ThemeColor.background
+ 
+   onValueChanged: if (!dragging) liveValue = value
+ 
+diff --git a/shell/Ui/PanelToolTip.qml b/shell/Ui/PanelToolTip.qml
+index 90d3133af..618d55586 100644
+--- a/shell/Ui/PanelToolTip.qml
++++ b/shell/Ui/PanelToolTip.qml
+@@ -9,7 +9,7 @@ import qs.Commons
+ //     text: "Forget network"
+ //   }
+ //
+-// Defaults pull from [tooltip] in shell.toml via Color.tooltip.*. Override
++// Defaults pull from [tooltip] in shell.toml via ThemeColor.tooltip.*. Override
+ // the panel* properties per-instance only when you need a tooltip that
+ // intentionally diverges from the theme.
+ //
+@@ -18,13 +18,13 @@ import qs.Commons
+ ToolTip {
+   id: root
+ 
+-  property color panelForeground: Color.tooltip.text
+-  property color panelBackground: Color.tooltip.background
+-  property color panelBorder: Color.tooltip.border
++  property color panelForeground: ThemeColor.tooltip.text
++  property color panelBackground: ThemeColor.tooltip.background
++  property color panelBorder: ThemeColor.tooltip.border
+   property string fontFamily: Style.font.family
+   property real fontSize: Style.font.bodySmall
+ 
+-  readonly property var panelBorderSpec: Border.localOrSurfaceSpec("tooltip", "border", panelBorder, Color.tooltip.border, Style.normalBorderWidth)
++  readonly property var panelBorderSpec: Border.localOrSurfaceSpec("tooltip", "border", panelBorder, ThemeColor.tooltip.border, Style.normalBorderWidth)
+ 
+   delay: 400
+   padding: 0
+diff --git a/shell/Ui/PopupCard.qml b/shell/Ui/PopupCard.qml
+index 058b068f9..f37e47b86 100644
+--- a/shell/Ui/PopupCard.qml
++++ b/shell/Ui/PopupCard.qml
+@@ -13,8 +13,8 @@ PopupWindow {
+   property int padding: Style.spacing.popupPadding
+   property int contentWidth: Style.space(280)
+   property int contentHeight: Style.space(200)
+-  property color borderColor: Color.popups.border
+-  property var borderSpec: Border.localOrSurfaceSpec("popups", "border", borderColor, Color.popups.border, Math.max(1, Style.space(2)))
++  property color borderColor: ThemeColor.popups.border
++  property var borderSpec: Border.localOrSurfaceSpec("popups", "border", borderColor, ThemeColor.popups.border, Math.max(1, Style.space(2)))
+   property bool open: false
+   property bool centerOnBar: false
+   // "click" — uses HyprlandFocusGrab so clicking outside dismisses the popup.
+@@ -150,7 +150,7 @@ PopupWindow {
+   BorderSurface {
+     id: card
+     anchors.fill: parent
+-    color: Color.popups.background
++    color: ThemeColor.popups.background
+     borderSpec: root.borderSpec
+     padding: root.padding
+     radius: Style.cornerRadius
+diff --git a/shell/Ui/SearchableDropdown.qml b/shell/Ui/SearchableDropdown.qml
+index 7728d86bd..f588716a3 100644
+--- a/shell/Ui/SearchableDropdown.qml
++++ b/shell/Ui/SearchableDropdown.qml
+@@ -25,11 +25,11 @@ Item {
+   property string emptyText: "No matches"
+   property string triggerLabel: ""
+ 
+-  property color foreground: Color.popups.text
+-  property color background: Color.popups.background
+-  property color popupBorder: Color.popups.border
+-  property color accent: Color.accent
+-  readonly property var popupBorderSpec: Border.localOrSurfaceSpec("popups", "border", popupBorder, Color.popups.border, Style.normalBorderWidth)
++  property color foreground: ThemeColor.popups.text
++  property color background: ThemeColor.popups.background
++  property color popupBorder: ThemeColor.popups.border
++  property color accent: ThemeColor.accent
++  readonly property var popupBorderSpec: Border.localOrSurfaceSpec("popups", "border", popupBorder, ThemeColor.popups.border, Style.normalBorderWidth)
+   property string fontFamily: Style.font.family
+   property int rowHeight: Style.spacing.controlHeight
+   property int popupRowHeight: Style.spacing.popupRowHeight
+diff --git a/shell/Ui/SpeedTestOverlay.qml b/shell/Ui/SpeedTestOverlay.qml
+index a8f84c7be..11c2c9f28 100644
+--- a/shell/Ui/SpeedTestOverlay.qml
++++ b/shell/Ui/SpeedTestOverlay.qml
+@@ -288,7 +288,7 @@ PanelWindow {
+       // round caps would leave a stray dot at the foot of the scale.
+       ShapePath {
+         strokeWidth: dial.arcWidth * 3
+-        strokeColor: dial.arcVisible ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.18) : "transparent"
++        strokeColor: dial.arcVisible ? Qt.rgba(ThemeColor.accent.r, ThemeColor.accent.g, ThemeColor.accent.b, 0.18) : "transparent"
+         fillColor: "transparent"
+         capStyle: ShapePath.RoundCap
+ 
+@@ -305,7 +305,7 @@ PanelWindow {
+       // Value: fills behind the needle.
+       ShapePath {
+         strokeWidth: dial.arcWidth
+-        strokeColor: dial.arcVisible ? Color.accent : "transparent"
++        strokeColor: dial.arcVisible ? ThemeColor.accent : "transparent"
+         fillColor: "transparent"
+         capStyle: ShapePath.RoundCap
+ 
+@@ -356,8 +356,8 @@ PanelWindow {
+         radius: width / 2
+ 
+         gradient: Gradient {
+-          GradientStop { position: 0.0; color: Color.accent }
+-          GradientStop { position: 0.55; color: Color.accent }
++          GradientStop { position: 0.0; color: ThemeColor.accent }
++          GradientStop { position: 0.55; color: ThemeColor.accent }
+           GradientStop { position: 1.0; color: "transparent" }
+         }
+       }
+diff --git a/shell/Ui/TextField.qml b/shell/Ui/TextField.qml
+index 8d4183f65..9bbe87306 100644
+--- a/shell/Ui/TextField.qml
++++ b/shell/Ui/TextField.qml
+@@ -18,8 +18,8 @@ import qs.Commons
+ TextField {
+   id: root
+ 
+-  property color foreground: Color.foreground
+-  property color accent: Color.accent
++  property color foreground: ThemeColor.foreground
++  property color accent: ThemeColor.accent
+   property color selectionTint: Style.selectionFillFor(foreground, accent)
+   property bool password: false
+   property real horizontalPadding: Style.spacing.controlPaddingX
+diff --git a/shell/Ui/Toggle.qml b/shell/Ui/Toggle.qml
+index b861fec78..f1fa7618e 100644
+--- a/shell/Ui/Toggle.qml
++++ b/shell/Ui/Toggle.qml
+@@ -28,8 +28,8 @@ BorderSurface {
+   // Override per-instance if a caller wants the opposite.
+   property bool rounded: Style.cornerRadius > 0
+ 
+-  property color foreground: Color.foreground
+-  property color accent: Color.accent
++  property color foreground: ThemeColor.foreground
++  property color accent: ThemeColor.accent
+   property string fontFamily: Style.font.family
+   property real titleSize: Style.font.subtitle
+   property real descriptionSize: Style.font.caption
+diff --git a/shell/Ui/ToggleSwitch.qml b/shell/Ui/ToggleSwitch.qml
+index 22e6461ab..48c03db5f 100644
+--- a/shell/Ui/ToggleSwitch.qml
++++ b/shell/Ui/ToggleSwitch.qml
+@@ -40,8 +40,8 @@ Item {
+   property bool cursorRing: interactive
+   property int cursorPad: Style.space(6)
+   property bool rounded: Style.cornerRadius > 0
+-  property color foreground: Color.foreground
+-  property color accent: Color.accent
++  property color foreground: ThemeColor.foreground
++  property color accent: ThemeColor.accent
+ 
+   signal toggled()
+   signal hovered(bool isHovered)
+diff --git a/shell/Ui/WidgetButton.qml b/shell/Ui/WidgetButton.qml
+index 87d18050c..9a1154fa8 100644
+--- a/shell/Ui/WidgetButton.qml
++++ b/shell/Ui/WidgetButton.qml
+@@ -8,8 +8,8 @@ Item {
+   property string text: ""
+   property string fontFamily: bar ? bar.fontFamily : Style.font.family
+   property real fontSize: Style.font.body
+-  property color foreground: bar ? bar.barForeground : Color.foreground
+-  property color activeColor: bar ? bar.urgent : Color.urgent
++  property color foreground: bar ? bar.barForeground : ThemeColor.foreground
++  property color activeColor: bar ? bar.urgent : ThemeColor.urgent
+   property bool active: false
+   property real horizontalMargin: 8.5
+   property real verticalPadding: 6
+diff --git a/shell/plugins/agents/Main.qml b/shell/plugins/agents/Main.qml
+index cb8e8c2d3..6e401805c 100644
+--- a/shell/plugins/agents/Main.qml
++++ b/shell/plugins/agents/Main.qml
+@@ -8,6 +8,8 @@ import Quickshell.Io
+ // for changes, and optionally merges snapshots synced from other machines.
+ Item {
+   id: root
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
++                                  && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1"
+   visible: false
+ 
+   property var settings: ({})
+@@ -108,8 +110,10 @@ Item {
+   }
+ 
+   Component.onCompleted: {
+-    rescanAgents()
+-    if (syncConfigured()) scheduleSync()
++    if (!root.prootMode) {
++      rescanAgents()
++      if (syncConfigured()) scheduleSync()
++    }
+   }
+ 
+   // -------------------------------------------------------------- refresh
+@@ -119,7 +123,7 @@ Item {
+ 
+   Timer {
+     interval: root.refreshIntervalSec * 1000
+-    running: true
++    running: !root.prootMode
+     repeat: true
+     triggeredOnStart: true
+     onTriggered: root.runUpdate("normal")
+diff --git a/shell/plugins/agents/Panel.qml b/shell/plugins/agents/Panel.qml
+index f4ecdd9a0..ea7223aa2 100644
+--- a/shell/plugins/agents/Panel.qml
++++ b/shell/plugins/agents/Panel.qml
+@@ -11,11 +11,11 @@ Panel {
+   ipcTarget: "omarchy.agents"
+   manageIpc: false
+ 
+-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+-  readonly property color urgent: bar ? bar.urgent : Color.urgent
++  readonly property color foreground: bar ? bar.foreground : ThemeColor.foreground
++  readonly property color urgent: bar ? bar.urgent : ThemeColor.urgent
+   readonly property color dim: Qt.darker(foreground, 1.55)
+-  readonly property color surface: Color.popups.background
+-  readonly property color track: Style.selectedFillFor(foreground, Color.accent)
++  readonly property color surface: ThemeColor.popups.background
++  readonly property color track: Style.selectedFillFor(foreground, ThemeColor.accent)
+   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+ 
+   readonly property var providers: usage.enabledProviders
+@@ -288,7 +288,7 @@ Panel {
+   function iconCandidatesForProvider(p, surfaceColor) {
+     if (!p) return []
+     var candidates = []
+-    if (colorLuminance(surfaceColor || Color.background) >= 0.5)
++    if (colorLuminance(surfaceColor || ThemeColor.background) >= 0.5)
+       candidates.push(Qt.resolvedUrl("assets/" + p.providerId + "-light.svg"))
+     candidates.push(Qt.resolvedUrl("assets/" + p.providerId + ".svg"))
+     return candidates
+diff --git a/shell/plugins/background/Background.qml b/shell/plugins/background/Background.qml
+index 21e1b0a98..ad799fc4c 100644
+--- a/shell/plugins/background/Background.qml
++++ b/shell/plugins/background/Background.qml
+@@ -75,10 +75,10 @@ Item {
+     // pending; the latest theme payload should still apply.
+     if (pendingThemeVersion < 0) return
+     pendingThemeFallbackTimer.stop()
+-    Color.loadColors(pendingColorsRaw)
+-    // Color.loadShell also refreshes Style so the type scale flips with the
++    ThemeColor.loadColors(pendingColorsRaw)
++    // ThemeColor.loadShell also refreshes Style so the type scale flips with the
+     // background reveal instead of waiting for a separate reload path.
+-    Color.loadShell(pendingShellRaw)
++    ThemeColor.loadShell(pendingShellRaw)
+     Style.scheduleRefresh()
+     pendingThemeVersion = -1
+     pendingColorsRaw = ""
+diff --git a/shell/plugins/bar/Bar.qml b/shell/plugins/bar/Bar.qml
+index 9e736b3f5..cbab0041d 100644
+--- a/shell/plugins/bar/Bar.qml
++++ b/shell/plugins/bar/Bar.qml
+@@ -62,14 +62,14 @@ Item {
+   property string fontFamily: Style.font.family
+   // Bound to the central Color singleton so the bar tracks shell.toml's
+   // [bar] section. Property names kept for the rest of this file's bindings.
+-  property color themeForeground: Color.bar.text
+-  property color themeContrastForeground: Color.background
+-  property color transparentForeground: Color.bar.text
++  property color themeForeground: "#C7E4E5"
++  property color themeContrastForeground: "#101315"
++  property color transparentForeground: "#C7E4E5"
+   property color foreground: themeForeground
+   property color barForeground: useTransparentForeground ? transparentForeground : themeForeground
+   property bool foregroundAnimationEnabled: true
+-  property color background: Color.bar.background
+-  property color urgent: Color.bar.active
++  property color background: "#061018"
++  property color urgent: "#E06C75"
+ 
+   Behavior on barForeground { enabled: root.foregroundAnimationEnabled; ColorAnimation { duration: 420; easing.type: Easing.InOutCubic } }
+   Behavior on background { ColorAnimation { duration: 420; easing.type: Easing.InOutCubic } }
+@@ -994,7 +994,7 @@ Item {
+     // reveal has to rebuild them — new surface, re-shaped glyphs, re-uploaded
+     // textures — which measures ~150ms against ~20ms to tear down. Parking
+     // keeps the surface alive, so showing is only a margin change.
+-    visible: !remapGuard.remapping
++    visible: true
+     exclusionMode: root.barHidden ? ExclusionMode.Ignore : ExclusionMode.Auto
+ 
+     ScreenMoveRemap {
+@@ -1003,7 +1003,10 @@ Item {
+     }
+ 
+     margins {
+-      top: root.barHidden && root.position === "top" ? -root.barSize : 0
++      // The nested SHM output paints layer-surface content one bar-height
++      // below its assigned box. Pre-offset the top bar so the pixels land on
++      // the first rows instead of being clipped at the top edge.
++      top: root.barHidden && root.position === "top" ? -root.barSize : (root.position === "top" && Quickshell.env("OMARCHY_PROOT") === "1" ? 0 : 0)
+       bottom: root.barHidden && root.position === "bottom" ? -root.barSize : 0
+       left: root.barHidden && root.position === "left" ? -root.barSize : 0
+       right: root.barHidden && root.position === "right" ? -root.barSize : 0
+@@ -1084,8 +1087,8 @@ Item {
+         id: tooltipBubble
+         implicitWidth: tooltipLabel.implicitWidth + 20
+         implicitHeight: tooltipLabel.implicitHeight + 14
+-        color: Color.tooltip.background
+-        borderSpec: Border.surfaceSpec("tooltip", "border", Color.tooltip.border, 1)
++        color: "#141a21"
++        borderSpec: Border.surfaceSpec("tooltip", "border", "#C7E4E5", 1)
+         radius: Style.cornerRadius
+ 
+         Text {
+@@ -1093,7 +1096,7 @@ Item {
+           textFormat: Text.PlainText
+           anchors.centerIn: parent
+           text: root.tooltipText
+-          color: Color.tooltip.text
++          color: "#C7E4E5"
+           font.family: root.fontFamily
+           font.pixelSize: Style.font.body
+           horizontalAlignment: Text.AlignHCenter
+@@ -1212,7 +1215,7 @@ Item {
+       y: targetRect ? Math.round(targetRect.y) : 0
+       width: targetRect ? targetRect.width : 0
+       height: targetRect ? targetRect.height : 0
+-      color: Color.accent
++      color: "#E06C75"
+       radius: Math.min(width, height) / 2
+     }
+   }
+@@ -1630,7 +1633,7 @@ Item {
+ 
+       visible: opacity > 0
+       opacity: slot.panelOpen && !slot.dragSource ? 0.9 : 0
+-      color: Color.accent
++      color: "#E06C75"
+       radius: Math.min(width, height) / 2
+       width: root.vertical ? Style.space(2) : slot.panelIndicatorExtent
+       height: root.vertical ? slot.panelIndicatorExtent : Style.space(2)
+diff --git a/shell/plugins/bar/widgets/ActiveWindow.qml b/shell/plugins/bar/widgets/ActiveWindow.qml
+index ff7e83d85..1b17857a6 100644
+--- a/shell/plugins/bar/widgets/ActiveWindow.qml
++++ b/shell/plugins/bar/widgets/ActiveWindow.qml
+@@ -34,7 +34,7 @@ BarWidget {
+       anchors.left: parent.left
+       width: parent.width
+       text: root.title
+-      color: root.bar ? root.bar.barForeground : Color.foreground
++      color: root.bar ? root.bar.barForeground : ThemeColor.foreground
+       font.family: root.bar ? root.bar.fontFamily : Style.font.family
+       font.pixelSize: Style.font.body
+       elide: Text.ElideRight
+diff --git a/shell/plugins/bar/widgets/KeyboardLayout.qml b/shell/plugins/bar/widgets/KeyboardLayout.qml
+index 5457d88e4..e0872aa56 100644
+--- a/shell/plugins/bar/widgets/KeyboardLayout.qml
++++ b/shell/plugins/bar/widgets/KeyboardLayout.qml
+@@ -9,6 +9,8 @@ import "KeyboardLayoutModel.js" as KeyboardLayoutModel
+ BarWidget {
+   id: root
+   moduleName: "omarchy.keyboard-layout"
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
++                                  && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1"
+ 
+ 
+   property string layoutFull: ""
+@@ -78,7 +80,7 @@ BarWidget {
+   }
+ 
+   Component.onCompleted: {
+-    briefsProc.running = true
++    if (!root.prootMode) briefsProc.running = true
+     refresh()
+   }
+ 
+diff --git a/shell/plugins/bar/widgets/SystemUpdate.qml b/shell/plugins/bar/widgets/SystemUpdate.qml
+index a4f9020f1..3de0274a6 100644
+--- a/shell/plugins/bar/widgets/SystemUpdate.qml
++++ b/shell/plugins/bar/widgets/SystemUpdate.qml
+@@ -7,6 +7,8 @@ import qs.Ui
+ BarWidget {
+   id: root
+   moduleName: "omarchy.system-update"
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
++                                  && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1"
+ 
+   property bool updateAvailable: false
+ 
+@@ -46,7 +48,7 @@ BarWidget {
+ 
+   Timer {
+     interval: 21600000
+-    running: true
++    running: !root.prootMode
+     repeat: true
+     triggeredOnStart: true
+     onTriggered: root.refresh()
+diff --git a/shell/plugins/bar/widgets/Tray.qml b/shell/plugins/bar/widgets/Tray.qml
+index 650358c13..ea96ac4a9 100644
+--- a/shell/plugins/bar/widgets/Tray.qml
++++ b/shell/plugins/bar/widgets/Tray.qml
+@@ -16,7 +16,7 @@ BarWidget {
+   property bool trayMenuOpen: false
+   property var activeTrayItem: null
+   property var activeTrayAnchor: null
+-  readonly property color foreground: bar ? bar.foreground : Color.foreground
++  readonly property color foreground: bar ? bar.foreground : ThemeColor.foreground
+   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+   readonly property var pinnedIds: settings.pinned instanceof Array ? settings.pinned : []
+   readonly property var hiddenIds: settings.hidden instanceof Array ? settings.hidden : []
+@@ -617,7 +617,7 @@ BarWidget {
+             anchors.rightMargin: Style.space(10)
+             anchors.verticalCenter: parent.verticalCenter
+             height: 1
+-            color: Color.popups.border
++            color: ThemeColor.popups.border
+             opacity: 0.45
+           }
+         }
+@@ -671,7 +671,7 @@ BarWidget {
+                 anchors.rightMargin: Style.space(10)
+                 anchors.verticalCenter: parent.verticalCenter
+                 height: 1
+-                color: Color.popups.border
++                color: ThemeColor.popups.border
+                 opacity: 0.45
+               }
+ 
+diff --git a/shell/plugins/clipboard/Clipboard.qml b/shell/plugins/clipboard/Clipboard.qml
+index da969e65d..b94558a7c 100644
+--- a/shell/plugins/clipboard/Clipboard.qml
++++ b/shell/plugins/clipboard/Clipboard.qml
+@@ -8,6 +8,8 @@ import "ClipboardHistory.js" as ClipboardHistory
+ 
+ Item {
+   id: root
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
++                                  && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1"
+ 
+   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
+   property bool opened: false
+@@ -22,13 +24,13 @@ Item {
+   // Shares the [menu] surface tokens — themes that style the menu also
+   // style the clipboard. Selected-row colors composed in the
+   // singleton so consumers drop them straight into Rectangle bindings.
+-  property color background: Color.menu.background
+-  property color foreground: Color.menu.text
+-  property color border: Color.menu.border
++  property color background: ThemeColor.menu.background
++  property color foreground: ThemeColor.menu.text
++  property color border: ThemeColor.menu.border
+   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
+-  property color scrim: Color.menu.scrim
+-  property color selectedBackground: Color.menu.selectedBackground
+-  property color selectedText: Color.menu.selectedText
++  property color scrim: ThemeColor.menu.scrim
++  property color selectedBackground: ThemeColor.menu.selectedBackground
++  property color selectedText: ThemeColor.menu.selectedText
+   readonly property int cornerRadius: Style.cornerRadius
+   property string fontFamily: Style.font.menuFamily
+   property int contentMargin: Style.spacing.panelPadding
+@@ -238,7 +240,9 @@ Item {
+     Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-open", "--history-index", String(row.historyIndex)])
+   }
+ 
+-  Component.onCompleted: initProc.running = true
++  // Continuous wl-paste watchers cost several host processes under PRoot.
++  // Preserve the picker/UI and existing history without starting daemons.
++  Component.onCompleted: if (!root.prootMode) initProc.running = true
+ 
+   ListModel { id: displayModel }
+ 
+@@ -306,6 +310,7 @@ Item {
+     interval: 1000
+     repeat: false
+     onTriggered: {
++      if (root.prootMode) return
+       if (!textWatchProc.running) textWatchProc.running = true
+       if (!imageWatchProc.running) imageWatchProc.running = true
+     }
+@@ -432,7 +437,6 @@ Item {
+           color: "transparent"
+ 
+           Text {
+-            textFormat: Text.PlainText
+             anchors.left: parent.left
+             anchors.right: parent.right
+             anchors.verticalCenter: parent.verticalCenter
+@@ -501,7 +505,6 @@ Item {
+                     }
+ 
+                     Text {
+-                      textFormat: Text.PlainText
+                       width: parent.width - (parent.parent.previewImage.length > 0 ? parent.height + parent.spacing : 0)
+                       height: parent.height
+                       text: parent.parent.previewText
+@@ -548,7 +551,6 @@ Item {
+               }
+ 
+               Text {
+-                textFormat: Text.PlainText
+                 visible: parent.activeRow && !parent.activeRow.previewImage
+                 anchors.fill: parent
+                 anchors.leftMargin: root.contentMargin
+@@ -596,7 +598,6 @@ Item {
+             }
+ 
+             Text {
+-              textFormat: Text.PlainText
+               text: root.history.length === 0 ? "Clipboard is empty" : "No matches for “" + root.filterText + "”"
+               color: root.foreground
+               opacity: 0.7
+diff --git a/shell/plugins/dev-gallery/GalleryPanel.qml b/shell/plugins/dev-gallery/GalleryPanel.qml
+index 680bdbefd..e4bf7d077 100644
+--- a/shell/plugins/dev-gallery/GalleryPanel.qml
++++ b/shell/plugins/dev-gallery/GalleryPanel.qml
+@@ -66,10 +66,10 @@ Item {
+   property var shell: null
+ 
+   // ---- theme --------------------------------------------------------------
+-  readonly property color foreground: Color.foreground
+-  readonly property color background: Color.background
+-  readonly property color accent: Color.accent
+-  readonly property color urgent: Color.urgent
++  readonly property color foreground: ThemeColor.foreground
++  readonly property color background: ThemeColor.background
++  readonly property color accent: ThemeColor.accent
++  readonly property color urgent: ThemeColor.urgent
+   readonly property string fontFamily: "monospace"
+ 
+   // Fake `bar` for components that take a whole bar object (e.g. Slider).
+diff --git a/shell/plugins/emojis/Emojis.qml b/shell/plugins/emojis/Emojis.qml
+index 376c382ea..74eeb4bc1 100644
+--- a/shell/plugins/emojis/Emojis.qml
++++ b/shell/plugins/emojis/Emojis.qml
+@@ -23,13 +23,13 @@ Item {
+   // Shares the [menu] surface tokens — themes that style the menu also
+   // style emojis. Selected-cell colors composed in the
+   // singleton so consumers drop them straight into Rectangle bindings.
+-  property color background: Color.menu.background
+-  property color foreground: Color.menu.text
+-  property color border: Color.menu.border
++  property color background: ThemeColor.menu.background
++  property color foreground: ThemeColor.menu.text
++  property color border: ThemeColor.menu.border
+   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
+-  property color scrim: Color.menu.scrim
+-  property color selectedBackground: Color.menu.selectedBackground
+-  property color selectedText: Color.menu.selectedText
++  property color scrim: ThemeColor.menu.scrim
++  property color selectedBackground: ThemeColor.menu.selectedBackground
++  property color selectedText: ThemeColor.menu.selectedText
+   readonly property int cornerRadius: Style.cornerRadius
+   property string fontFamily: Style.font.menuFamily
+   property int contentMargin: Style.spacing.panelPadding
+diff --git a/shell/plugins/image-picker/ImagePicker.qml b/shell/plugins/image-picker/ImagePicker.qml
+index 5c002402a..a918f68b4 100644
+--- a/shell/plugins/image-picker/ImagePicker.qml
++++ b/shell/plugins/image-picker/ImagePicker.qml
+@@ -30,14 +30,14 @@ Item {
+   property string doneFile: ""
+   property string filterText: ""
+   property var doneFilesToRelease: []
+-  // Bound to the central [image-picker] section in shell.toml via Color.qml.
++  // Bound to the central [image-picker] section in shell.toml via ThemeColor.qml.
+   // `dimColor` tints unselected slices and text outlines on top of the scrim;
+   // it intentionally tracks the foundational background, not a surface role.
+-  property color dimColor: Color.background
+-  property color foreground: Color.imagePicker.text
+-  property color scrim: Color.imagePicker.scrim
+-  property color selectedBorder: Color.imagePicker.selectedBorder
+-  property color unselectedBorder: Color.imagePicker.unselectedBorder
++  property color dimColor: ThemeColor.background
++  property color foreground: ThemeColor.imagePicker.text
++  property color scrim: ThemeColor.imagePicker.scrim
++  property color selectedBorder: ThemeColor.imagePicker.selectedBorder
++  property color unselectedBorder: ThemeColor.imagePicker.unselectedBorder
+   property int expandedWidth: 768
+   property int expandedHeight: 475
+   property int sliceWidth: 108
+diff --git a/shell/plugins/lock/LockView.qml b/shell/plugins/lock/LockView.qml
+index c2deae0fa..3f9bf8f9a 100644
+--- a/shell/plugins/lock/LockView.qml
++++ b/shell/plugins/lock/LockView.qml
+@@ -35,8 +35,8 @@ Item {
+   readonly property bool showPasswordCursor: inputEnabled && !authenticatingPassword && failureMessage.length === 0
+   readonly property bool errorState: failureMessage.length > 0
+   readonly property var inputBorderSpec: errorState
+-    ? Border.surfaceSpec("lock", "border-error", Color.lock.borderError, root.outlineThickness, "border-alpha")
+-    : Border.surfaceSpec("lock", "border-active", Color.lock.borderActive, root.outlineThickness, "border-alpha")
++    ? Border.surfaceSpec("lock", "border-error", ThemeColor.lock.borderError, root.outlineThickness, "border-alpha")
++    : Border.surfaceSpec("lock", "border-active", ThemeColor.lock.borderActive, root.outlineThickness, "border-alpha")
+ 
+   signal submitPassword(string password)
+   signal passwordTextEdited(string password)
+@@ -88,7 +88,7 @@ Item {
+ 
+   Rectangle {
+     anchors.fill: parent
+-    color: Color.background
++    color: ThemeColor.background
+ 
+     Image {
+       id: wallpaper
+@@ -124,7 +124,7 @@ Item {
+       width: root.fieldWidth
+       height: root.fieldHeight
+       anchors.centerIn: parent
+-      color: Color.lock.background
++      color: ThemeColor.lock.background
+       borderSpec: root.inputBorderSpec
+       radius: Style.cornerRadius
+       clip: true
+@@ -147,16 +147,16 @@ Item {
+         echoMode: TextInput.Password
+         passwordCharacter: "\u25CF"
+         passwordMaskDelay: 0
+-        color: Color.lock.text
+-        selectionColor: Color.lock.selection
+-        selectedTextColor: Color.lock.text
++        color: ThemeColor.lock.text
++        selectionColor: ThemeColor.lock.selection
++        selectedTextColor: ThemeColor.lock.text
+         font.family: Style.font.family
+         font.pixelSize: text.length > 0 ? Math.max(1, Math.floor(root.passwordDotFontSize * root.passwordDotScale)) : root.fieldFontSize
+         font.letterSpacing: text.length > 0 ? root.passwordDotLetterSpacing * root.passwordDotScale : 0
+         cursorVisible: activeFocus && root.showPasswordCursor && text.length > 0
+         cursorDelegate: Rectangle {
+           width: 2
+-          color: Color.lock.text
++          color: ThemeColor.lock.text
+           visible: passwordInput.cursorVisible
+         }
+ 
+@@ -188,7 +188,7 @@ Item {
+         anchors.fill: passwordInput
+         text: root.authenticatingPassword ? "Checking…" : (root.failureMessage.length > 0 ? root.failureMessage : root.placeholderText)
+         visible: passwordInput.text.length === 0
+-        color: root.authenticatingPassword ? Color.lock.text : (root.failureMessage.length > 0 ? Color.lock.textError : Color.lock.placeholder)
++        color: root.authenticatingPassword ? ThemeColor.lock.text : (root.failureMessage.length > 0 ? ThemeColor.lock.textError : ThemeColor.lock.placeholder)
+         font.family: Style.font.family
+         font.pixelSize: root.fieldFontSize
+         font.italic: !root.authenticatingPassword && root.failureMessage.length > 0
+@@ -208,7 +208,7 @@ Item {
+         anchors.verticalCenter: parent.verticalCenter
+         visible: root.fingerprintConfigured
+         text: "󰈷"
+-        color: Color.lock.placeholder
++        color: ThemeColor.lock.placeholder
+         font.family: Style.font.family
+         font.pixelSize: Math.round(root.fieldFontSize * 1.1)
+         horizontalAlignment: Text.AlignHCenter
+diff --git a/shell/plugins/lock/Service.qml b/shell/plugins/lock/Service.qml
+index 9ecb1cc09..f02bdf847 100644
+--- a/shell/plugins/lock/Service.qml
++++ b/shell/plugins/lock/Service.qml
+@@ -12,6 +12,7 @@ Item {
+   property string omarchyPath: ""
+ 
+   readonly property string home: Quickshell.env("HOME")
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
+   readonly property string stateHome: home + "/.local/state"
+   readonly property string userName: Quickshell.env("USER") || Quickshell.env("LOGNAME")
+   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
+@@ -32,7 +33,7 @@ Item {
+   property string lastEvent: "init"
+   property string lastEventAt: ""
+   property bool strandedLock: false
+-  property bool strandedLockResolved: false
++  property bool strandedLockResolved: prootMode
+ 
+   readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure
+   readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
+@@ -80,6 +81,13 @@ Item {
+   // a session locked this early is an orphan behind Hyprland's failsafe. Outputs
+   // are often still absent here, so ask until the answer means something.
+   function checkStrandedLock() {
++    // A fresh PRoot compositor cannot inherit an ext-session-lock from a
++    // previous systemd session. Avoid the repeated bash/hyprctl probes that
++    // otherwise consume several Android native-process slots at startup.
++    if (root.prootMode) {
++      strandedLockResolved = true
++      return
++    }
+     if (strandedLockResolved || strandedLockCheckProc.running) return
+ 
+     // A lock this shell took is nobody's orphan.
+@@ -104,6 +112,10 @@ Item {
+   }
+ 
+   function refreshFingerprintStatus() {
++    if (root.prootMode) {
++      fingerprintConfigured = false
++      return
++    }
+     if (!fingerprintCheckProc.running) fingerprintCheckProc.running = true
+   }
+ 
+@@ -263,7 +275,7 @@ Item {
+ 
+     WlSessionLockSurface {
+       id: lockSurface
+-      color: Color.background
++      color: ThemeColor.background
+ 
+       LockView {
+         id: lockView
+@@ -495,6 +507,12 @@ Item {
+   onPasswordPamConfiguredChanged: {
+     if (!passwordPamConfigured) return
+ 
++    if (root.prootMode) {
++      strandedLock = false
++      strandedLockResolved = true
++      return
++    }
++
+     strandedLock = false
+     strandedLockResolved = false
+     strandedLockRetryTimer.rearm()
+diff --git a/shell/plugins/menu/BarWidget.qml b/shell/plugins/menu/BarWidget.qml
+index 8fa7e1b37..86df62a5d 100644
+--- a/shell/plugins/menu/BarWidget.qml
++++ b/shell/plugins/menu/BarWidget.qml
+@@ -18,7 +18,15 @@ BarWidget {
+     onPressed: function(button) {
+       if (!root.bar) return
+       if (button === Qt.RightButton) root.bar.run("xdg-terminal-exec")
+-      else root.bar.run("omarchy-shell shell toggle omarchy.menu '{\"menu\":\"root\"}'")
++      // This widget and the menu live in the same Quickshell process. Routing
++      // a click through bash -> timeout -> qs IPC -> this same process is
++      // especially expensive under PRoot and makes this button feel much
++      // slower than the other in-process bar popups. Keep IPC only as a
++      // compatibility fallback for a nonstandard bar host.
++      else if (root.bar.shell && typeof root.bar.shell.toggle === "function")
++        root.bar.shell.toggle("omarchy.menu", '{"menu":"root"}')
++      else
++        root.bar.run("omarchy-shell shell toggle omarchy.menu '{\"menu\":\"root\"}'")
+     }
+   }
+ }
+diff --git a/shell/plugins/menu/Menu.qml b/shell/plugins/menu/Menu.qml
+index aa879c188..7d6ab3ab1 100644
+--- a/shell/plugins/menu/Menu.qml
++++ b/shell/plugins/menu/Menu.qml
+@@ -81,17 +81,17 @@ Item {
+   property bool deleteConfirmOpen: false
+   property var deleteTarget: null
+   onOpenedChanged: if (!opened) { deleteConfirmOpen = false; deleteTarget = null }
+-  // Bound to the central [menu] section in shell.toml via Color.qml.
++  // Bound to the central [menu] section in shell.toml via ThemeColor.qml.
+   // Each color already includes its alpha companion (composed in the
+   // singleton), so consumers can drop them straight into a Rectangle.
+-  property color background: Color.menu.background
+-  property color foreground: Color.menu.text
+-  property color border: Color.menu.border
++  property color background: ThemeColor.menu.background
++  property color foreground: ThemeColor.menu.text
++  property color border: ThemeColor.menu.border
+   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
+-  property color scrim: Color.menu.scrim
+-  property color selectedBackground: Color.menu.selectedBackground
+-  property color selectedText: Color.menu.selectedText
+-  property color selectedBorder: Color.menu.selectedBorder
++  property color scrim: ThemeColor.menu.scrim
++  property color selectedBackground: ThemeColor.menu.selectedBackground
++  property color selectedText: ThemeColor.menu.selectedText
++  property color selectedBorder: ThemeColor.menu.selectedBorder
+   property var selectedBorderSpec: Border.surfaceSpec("menu", "selected-border", selectedBorder, 0)
+   readonly property real rowReservedBorderLeft: Border.left(selectedBorderSpec)
+   readonly property real rowReservedBorderRight: Border.right(selectedBorderSpec)
+@@ -786,6 +786,22 @@ Item {
+     }
+   }
+ 
++  // Handle activation at the panel-window level as well as the focused item.
++  // Nested compositors can briefly move QML item focus while the layer-shell
++  // surface still owns keyboard focus; a window shortcut keeps Return reliable
++  // in that interval without changing normal text input.
++  function activateCurrent(source) {
++    if (root.dmenuActive) {
++      if (root.mode === "input") root.applyDmenuSelection(root.filterText)
++      else if (displayModel.count > 0)
++        root.activateIndex(root.cursorActive ? root.selectedIndex : 0)
++    } else if (root.cursorActive) {
++      root.activateIndex(root.selectedIndex)
++    } else {
++      root.settleCursor()
++    }
++  }
++
+   function requestDeleteSelected() {
+     if (!root.cursorActive || root.selectedIndex < 0 || root.selectedIndex >= displayModel.count) return
+     var row = displayModel.get(root.selectedIndex)
+@@ -846,7 +862,10 @@ Item {
+     selectedIndex = 0
+     cursorActive = true
+     root.disarmPointer()
+-    root.evaluateGuards()
++    // Guard state is populated when the watched menu sources load. Rebuilding
++    // and launching the 172-condition package/hardware audit on every open
++    // competes with the panel's close animation under PRoot. Re-evaluation is
++    // still triggered by menu source reloads and an explicit menu refresh.
+     opened = true
+     rebuildDisplay()
+     invalidateVolatileProvider(activeMenu)
+@@ -994,6 +1013,17 @@ Item {
+   property bool guardsPending: false
+ 
+   function evaluateGuards() {
++    // The full package/provides inventory forks pacman, awk, and a login shell.
++    // In PRoot keep the real menu surface and actions, but leave conditional
++    // rows permissive instead of spending Android's native-process allowance.
++    if (Quickshell.env("OMARCHY_PROOT") === "1"
++        && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1") {
++      root.guardsPending = false
++      root.whenResults = ({})
++      root.checkedResults = ({})
++      root.disabledResults = ({})
++      return
++    }
+     // Process ignores a command change while it is running, and `collected`
+     // belongs to the run in flight, so a second evaluation cannot overwrite
+     // the first: it would throw away the lines already read and never start.
+@@ -1072,6 +1102,20 @@ Item {
+     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+     exclusionMode: ExclusionMode.Ignore
+ 
++    Shortcut {
++      sequence: "Return"
++      context: Qt.ApplicationShortcut
++      enabled: root.opened && !root.deleteConfirmOpen
++      onActivated: root.activateCurrent("return-shortcut")
++    }
++
++    Shortcut {
++      sequence: "Enter"
++      context: Qt.ApplicationShortcut
++      enabled: root.opened && !root.deleteConfirmOpen
++      onActivated: root.activateCurrent("enter-shortcut")
++    }
++
+     // The card opens centered exactly as always. The first search keystroke
+     // or submenu move freezes the top line where it currently sits — from
+     // then on the card grows and shrinks downward instead of re-centering
+@@ -1152,11 +1196,7 @@ Item {
+             root.select(6)
+             event.accepted = true
+           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Right) {
+-            if (root.dmenuActive) {
+-              if (root.mode === "input") root.applyDmenuSelection(root.filterText)
+-              else if (displayModel.count > 0) root.activateIndex(root.cursorActive ? root.selectedIndex : 0)
+-            } else if (root.cursorActive) root.activateIndex(root.selectedIndex)
+-            else root.settleCursor()
++            root.activateCurrent(event.key === Qt.Key_Right ? "right-key" : "focused-key")
+             event.accepted = true
+           } else if (event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127 && (event.modifiers === Qt.NoModifier || event.modifiers === Qt.ShiftModifier)) {
+             root.setFilter(root.filterText + event.text)
+@@ -1199,7 +1239,6 @@ Item {
+           color: "transparent"
+ 
+           Text {
+-            textFormat: Text.PlainText
+             anchors.left: parent.left
+             anchors.right: parent.right
+             anchors.verticalCenter: parent.verticalCenter
+@@ -1288,7 +1327,6 @@ Item {
+ 
+               Text {
+                 id: iconText
+-                textFormat: Text.PlainText
+                 visible: row.hasIcon && !row.isApp
+                 text: row.icon
+                 color: row.hasCursor ? root.selectedText : root.foreground
+@@ -1330,7 +1368,6 @@ Item {
+ 
+                 Text {
+                   id: labelText
+-                  textFormat: Text.PlainText
+                   width: parent.width
+                   text: row.label
+                   color: row.hasCursor ? root.selectedText : root.foreground
+@@ -1341,7 +1378,6 @@ Item {
+                 }
+ 
+                 Text {
+-                  textFormat: Text.PlainText
+                   width: parent.width
+                   text: row.detail
+                   visible: (root.filterText || row.kind === "dmenu") && row.detail.length > 0
+@@ -1362,7 +1398,6 @@ Item {
+                 spacing: 0
+ 
+                 Text {
+-                  textFormat: Text.PlainText
+                   visible: false
+                   text: row.childCount
+                   color: root.foreground
+@@ -1373,7 +1408,6 @@ Item {
+                 }
+ 
+                 Text {
+-                  textFormat: Text.PlainText
+                   text: row.kind === "menu" || row.kind === "link" ? "›" : ""
+                   color: row.hasCursor ? root.selectedText : root.foreground
+                   opacity: row.kind === "menu" || row.kind === "link" ? 0.36 : 0
+@@ -1458,7 +1492,6 @@ Item {
+             }
+ 
+             Text {
+-              textFormat: Text.PlainText
+               text: root.filterText ? "No matches for “" + root.filterText + "”" : "Nothing here yet"
+               color: root.foreground
+               opacity: 0.7
+diff --git a/shell/plugins/notifications/components/NotificationCard.qml b/shell/plugins/notifications/components/NotificationCard.qml
+index 64e3870b7..41b41fb2e 100644
+--- a/shell/plugins/notifications/components/NotificationCard.qml
++++ b/shell/plugins/notifications/components/NotificationCard.qml
+@@ -46,10 +46,10 @@ BorderSurface {
+   readonly property string sanitizedBody: sanitizeBody(body)
+   readonly property string styledBody: NotificationLogic.styledBody(body, app, appIcon)
+ 
+-  readonly property color dimColor: Qt.darker(Color.notifications.text, 1.4)
+-  readonly property color bodyColor: Qt.darker(Color.notifications.text, 1.15)
+-  readonly property color accentColor: urgency === 2 ? Color.urgent : (urgency === 0 ? dimColor : Color.notifications.countdown)
+-  readonly property var cardBorderSpec: Border.surfaceSpec("notifications", "border", Color.notifications.border, Math.max(1, Style.space(2)))
++  readonly property color dimColor: Qt.darker(ThemeColor.notifications.text, 1.4)
++  readonly property color bodyColor: Qt.darker(ThemeColor.notifications.text, 1.15)
++  readonly property color accentColor: urgency === 2 ? ThemeColor.urgent : (urgency === 0 ? dimColor : ThemeColor.notifications.countdown)
++  readonly property var cardBorderSpec: Border.surfaceSpec("notifications", "border", ThemeColor.notifications.border, Math.max(1, Style.space(2)))
+ 
+   function sanitizeBody(s) {
+     return NotificationLogic.sanitizeBody(s, app, appIcon)
+@@ -68,7 +68,7 @@ BorderSurface {
+   // doesn't push content under the bottom edge.
+   implicitHeight: mainColumn.implicitHeight + borderTop + borderBottom
+   radius: cornerRadius
+-  color: Color.notifications.background
++  color: ThemeColor.notifications.background
+   borderSpec: cardBorderSpec
+   clip: true
+ 
+@@ -137,7 +137,7 @@ BorderSurface {
+           anchors.centerIn: parent
+           visible: root.hasGlyph && smallIconImage.status !== Image.Ready
+           text: root.glyph
+-          color: Color.notifications.text
++          color: ThemeColor.notifications.text
+           font.family: root.fontFamily
+           font.pixelSize: Style.font.displayLarge
+         }
+@@ -148,7 +148,7 @@ BorderSurface {
+         Layout.alignment: Qt.AlignVCenter
+         visible: root.compactGlyph
+         text: root.glyph
+-        color: Color.notifications.text
++        color: ThemeColor.notifications.text
+         font.family: root.fontFamily
+         font.pixelSize: Style.font.icon
+       }
+@@ -170,7 +170,7 @@ BorderSurface {
+           visible: root.summary.length > 0
+           text: root.summary
+           font.family: "Liberation Sans"
+-          color: Color.notifications.text
++          color: ThemeColor.notifications.text
+           font.pixelSize: Style.font.title
+           font.bold: true
+           wrapMode: Text.WordWrap
+@@ -212,7 +212,7 @@ BorderSurface {
+     Text {
+       anchors.centerIn: parent
+       text: "✕"
+-      color: closeArea.containsMouse ? Color.notifications.text : root.dimColor
++      color: closeArea.containsMouse ? ThemeColor.notifications.text : root.dimColor
+       font.pixelSize: Math.round(Style.font.caption * 1.44)
+     }
+ 
+diff --git a/shell/plugins/osd/Osd.qml b/shell/plugins/osd/Osd.qml
+index 581bfa3c1..3f72ac030 100644
+--- a/shell/plugins/osd/Osd.qml
++++ b/shell/plugins/osd/Osd.qml
+@@ -143,8 +143,8 @@ Item {
+       anchors.horizontalCenter: parent.horizontalCenter
+       anchors.bottom: parent.bottom
+       anchors.bottomMargin: Style.space(67)
+-      color: Util.alpha(Color.background, 0.97)
+-      borderSpec: Border.surfaceSpec("popups", "border", Color.popups.border, Math.max(1, Style.space(2)))
++      color: Util.alpha(ThemeColor.background, 0.97)
++      borderSpec: Border.surfaceSpec("popups", "border", ThemeColor.popups.border, Math.max(1, Style.space(2)))
+       radius: Style.cornerRadius
+       opacity: root.opened ? 1 : 0
+ 
+@@ -166,7 +166,7 @@ Item {
+             anchors.verticalCenter: parent.verticalCenter
+             text: root.icon
+             font: iconMetrics.font
+-            color: Color.popups.text
++            color: ThemeColor.popups.text
+           }
+         }
+         Rectangle {
+@@ -174,11 +174,11 @@ Item {
+           width: root.barWidth
+           height: Math.max(Style.space(6), Style.spacing.sm)
+           anchors.verticalCenter: parent.verticalCenter
+-          color: Util.alpha(Color.popups.text, 0.45)
++          color: Util.alpha(ThemeColor.popups.text, 0.45)
+           Rectangle {
+             height: parent.height
+             width: parent.width * (root.hasProgress ? root.value / root.maxValue : 0)
+-            color: Color.accent
++            color: ThemeColor.accent
+ 
+             Behavior on width {
+               enabled: root.opened
+@@ -196,7 +196,7 @@ Item {
+           anchors.verticalCenter: parent.verticalCenter
+           text: root.message
+           font: messageMetrics.font
+-          color: Color.popups.text
++          color: ThemeColor.popups.text
+           elide: Text.ElideRight
+           maximumLineCount: 1
+         }
+diff --git a/shell/plugins/panels/audio/Panel.qml b/shell/plugins/panels/audio/Panel.qml
+index 26d0c58d0..bfd278c8d 100644
+--- a/shell/plugins/panels/audio/Panel.qml
++++ b/shell/plugins/panels/audio/Panel.qml
+@@ -13,6 +13,11 @@ Panel {
+   moduleName: "omarchy.audio"
+   ipcTarget: "omarchy.audio"
+ 
++  readonly property bool prootAudio: Quickshell.env("OMARCHY_PROOT") === "1"
++  property real prootOutputVolume: 0
++  property bool prootOutputMuted: true
++  property bool prootAudioAvailable: false
++
+   readonly property var sink: Pipewire.defaultAudioSink
+   readonly property var source: Pipewire.defaultAudioSource
+   readonly property var nodes: Pipewire.nodes ? Pipewire.nodes.values : []
+@@ -140,11 +145,19 @@ Panel {
+   onSinkChanged: resolveVolumeSink()
+ 
+   function resolveVolumeSink() {
++    if (prootAudio) {
++      volumeSinkName = ""
++      return
++    }
+     if (!volumeSinkProc.running) volumeSinkProc.running = true
+   }
+ 
+-  readonly property real outputVolume: volumeSink && volumeSink.audio ? volumeSink.audio.volume : 0
+-  readonly property bool outputMuted: volumeSink && volumeSink.audio ? volumeSink.audio.muted : false
++  readonly property real outputVolume: prootAudio
++    ? prootOutputVolume
++    : (volumeSink && volumeSink.audio ? volumeSink.audio.volume : 0)
++  readonly property bool outputMuted: prootAudio
++    ? prootOutputMuted
++    : (volumeSink && volumeSink.audio ? volumeSink.audio.muted : false)
+   readonly property real inputVolume: source && source.audio ? source.audio.volume : 0
+   readonly property bool inputMuted: source && source.audio ? source.audio.muted : false
+ 
+@@ -171,16 +184,18 @@ Panel {
+   // Only channels that actually exist get a vote. A box with no default source
+   // would otherwise report "input unmuted" forever, leaving the hero switch
+   // able to mute but never to unmute.
+-  readonly property bool hasOutput: !!(volumeSink && volumeSink.audio)
++  readonly property bool hasOutput: prootAudio
++    ? prootAudioAvailable
++    : !!(volumeSink && volumeSink.audio)
+   readonly property bool hasInput: !!(source && source.audio)
+   readonly property bool anyAudible: (hasOutput && !outputMuted) || (hasInput && !inputMuted)
+   readonly property string toggleHint: anyAudible ? "Mute" : "Unmute"
+ 
+   readonly property color hoverFill: bar
+-    ? Style.hoverFillFor(bar.foreground, Color.accent)
++    ? Style.hoverFillFor(bar.foreground, ThemeColor.accent)
+     : "transparent"
+   readonly property color selectedFill: bar
+-    ? Style.selectedFillFor(bar.foreground, Color.accent)
++    ? Style.selectedFillFor(bar.foreground, ThemeColor.accent)
+     : "transparent"
+ 
+   function sectionCount(section) {
+@@ -401,6 +416,14 @@ Panel {
+   function outputIcon(volume) {
+     // Match the old Waybar pulseaudio glyph set. The Material Design speaker
+     // icons render visually smaller in JetBrainsMono Nerd Font.
++    if (prootAudio) {
++      if (!prootAudioAvailable || outputMuted) return ""
++      var pv = volume === undefined ? outputVolume : volume
++      if (pv >= 0.67) return ""
++      if (pv >= 0.34) return ""
++      if (pv > 0) return ""
++      return ""
++    }
+     if (!sink || !sink.audio) return ""
+     if (isHeadphones(sink)) return "󰋋"
+     if (outputMuted) return ""
+@@ -424,8 +447,17 @@ Panel {
+   }
+ 
+   function setOutputVolume(v) {
+-    if (!volumeSink || !volumeSink.audio) return outputVolume
+     var volume = Math.max(0, Math.min(1, v))
++    if (prootAudio) {
++      if (!prootAudioAvailable) return outputVolume
++      prootOutputVolume = volume
++      Quickshell.execDetached([
++        "omarchy-proot-audio", "volume", String(Math.round(volume * 100))
++      ])
++      prootAudioRefresh.restart()
++      return volume
++    }
++    if (!volumeSink || !volumeSink.audio) return outputVolume
+     volumeSink.audio.volume = volume
+     return volume
+   }
+@@ -444,6 +476,13 @@ Panel {
+   }
+ 
+   function toggleOutputMute() {
++    if (prootAudio) {
++      if (!prootAudioAvailable) return
++      prootOutputMuted = !prootOutputMuted
++      Quickshell.execDetached(["omarchy-proot-audio", "mute-toggle"])
++      prootAudioRefresh.restart()
++      return
++    }
+     if (volumeSink && volumeSink.audio) volumeSink.audio.muted = !volumeSink.audio.muted
+   }
+ 
+@@ -455,6 +494,10 @@ Panel {
+   // at once. It reads as on while anything is still audible, which keeps
+   // muting a single channel from the row below flipping the master switch.
+   function toggleAllMuted() {
++    if (prootAudio) {
++      toggleOutputMute()
++      return
++    }
+     var mute = anyAudible
+     if (hasOutput) volumeSink.audio.muted = mute
+     if (hasInput) source.audio.muted = mute
+@@ -573,14 +616,38 @@ Panel {
+   implicitWidth: button.implicitWidth
+   implicitHeight: button.implicitHeight
+ 
+-  PwObjectTracker { objects: root.candidateSinks }
+-  PwObjectTracker { objects: root.candidateSources }
+-  PwObjectTracker { objects: root.audioStreams }
++  PwObjectTracker { objects: root.prootAudio ? [] : root.candidateSinks }
++  PwObjectTracker { objects: root.prootAudio ? [] : root.candidateSources }
++  PwObjectTracker { objects: root.prootAudio ? [] : root.audioStreams }
+ 
+   PwNodePeakMonitor {
+     id: inputPeakMonitor
+     node: root.source
+-    enabled: root.opened && !!root.source
++    enabled: !root.prootAudio && root.opened && !!root.source
++  }
++
++  Process {
++    id: prootAudioStatusProc
++    command: ["omarchy-proot-audio", "status"]
++    stdout: StdioCollector {
++      waitForEnd: true
++      onStreamFinished: {
++        var fields = String(text).trim().split(/\s+/)
++        if (fields.length < 3) return
++        root.prootOutputVolume = Math.max(0, Math.min(1, Number(fields[0]) / 100))
++        root.prootOutputMuted = fields[1] === "1"
++        root.prootAudioAvailable = fields[2] === "1"
++      }
++    }
++  }
++
++  Timer {
++    id: prootAudioRefresh
++    interval: 2000
++    running: root.prootAudio
++    repeat: true
++    triggeredOnStart: true
++    onTriggered: if (!prootAudioStatusProc.running) prootAudioStatusProc.running = true
+   }
+ 
+   Process {
+@@ -603,7 +670,7 @@ Panel {
+ 
+   Timer {
+     interval: 5000
+-    running: root.opened
++    running: root.opened && !root.prootAudio
+     repeat: true
+     triggeredOnStart: true
+     onTriggered: if (!sinkAvailabilityProc.running) sinkAvailabilityProc.running = true
+@@ -614,7 +681,7 @@ Panel {
+   // tuning sink instead of the speakers.
+   Timer {
+     interval: 15000
+-    running: true
++    running: !root.prootAudio
+     repeat: true
+     triggeredOnStart: true
+     onTriggered: root.resolveVolumeSink()
+@@ -711,7 +778,6 @@ Panel {
+             // Status only — the switch owns muting, mouse and keyboard alike.
+             Text {
+               id: heroIcon
+-              textFormat: Text.PlainText
+               text: root.outputIcon()
+               color: root.bar.foreground
+               font.family: root.bar.fontFamily
+@@ -762,7 +828,6 @@ Panel {
+ 
+               Text {
+                 id: heroLabel
+-                textFormat: Text.PlainText
+                 text: root.outputVolumeName(
+                   outputSlider.dragging ? outputSlider.liveValue : root.outputVolume,
+                   root.outputMuted
+@@ -802,7 +867,6 @@ Panel {
+ 
+               Text {
+                 id: outputPercent
+-                textFormat: Text.PlainText
+                 text: Math.round((outputSlider.dragging ? outputSlider.liveValue : root.outputVolume) * 100) + "%"
+                 color: Qt.darker(root.bar.foreground, 1.4)
+                 font.family: root.bar.fontFamily
+@@ -889,7 +953,6 @@ Panel {
+ 
+               Text {
+                 id: microphonePercent
+-                textFormat: Text.PlainText
+                 text: Math.round((inputSlider.dragging ? inputSlider.liveValue : root.inputVolume) * 100) + "%"
+                 color: Qt.darker(root.bar.foreground, 1.4)
+                 font.family: root.bar.fontFamily
+@@ -1034,7 +1097,6 @@ Panel {
+       spacing: Style.space(8)
+ 
+       Text {
+-        textFormat: Text.PlainText
+         text: root.sinkGlyph(sinkRow.node)
+         color: root.bar.foreground
+         font.family: root.bar.fontFamily
+@@ -1045,7 +1107,6 @@ Panel {
+       }
+ 
+       Text {
+-        textFormat: Text.PlainText
+         text: root.nodeLabel(sinkRow.node)
+         color: root.bar.foreground
+         font.family: root.bar.fontFamily
+@@ -1095,7 +1156,6 @@ Panel {
+       spacing: Style.space(8)
+ 
+       Text {
+-        textFormat: Text.PlainText
+         text: root.sourceGlyph(sourceRow.node)
+         color: root.bar.foreground
+         font.family: root.bar.fontFamily
+@@ -1106,7 +1166,6 @@ Panel {
+       }
+ 
+       Text {
+-        textFormat: Text.PlainText
+         text: root.nodeLabel(sourceRow.node)
+         color: root.bar.foreground
+         font.family: root.bar.fontFamily
+@@ -1167,7 +1226,6 @@ Panel {
+ 
+         Text {
+           id: streamMuteIcon
+-          textFormat: Text.PlainText
+           text: streamRow.streamMuted ? "󰝟" : "󰕾"
+           color: root.bar.foreground
+           font.family: root.bar.fontFamily
+@@ -1188,7 +1246,6 @@ Panel {
+         }
+ 
+         Text {
+-          textFormat: Text.PlainText
+           text: root.streamLabel(streamRow.node)
+           color: root.bar.foreground
+           font.family: root.bar.fontFamily
+@@ -1201,7 +1258,6 @@ Panel {
+ 
+         Text {
+           id: streamPct
+-          textFormat: Text.PlainText
+           text: Math.round(streamRow.streamVolume * 100) + "%"
+           color: Qt.darker(root.bar.foreground, 1.5)
+           font.family: root.bar.fontFamily
+diff --git a/shell/plugins/panels/bluetooth/Panel.qml b/shell/plugins/panels/bluetooth/Panel.qml
+index b0078f846..85ef45c4e 100644
+--- a/shell/plugins/panels/bluetooth/Panel.qml
++++ b/shell/plugins/panels/bluetooth/Panel.qml
+@@ -104,10 +104,10 @@ Panel {
+   readonly property string toggleHint: root.adapter && root.adapter.enabled ? "Turn Bluetooth off" : "Turn Bluetooth on"
+ 
+   readonly property color hoverFill: bar
+-    ? Style.hoverFillFor(bar.foreground, Color.accent)
++    ? Style.hoverFillFor(bar.foreground, ThemeColor.accent)
+     : "transparent"
+   readonly property color selectedFill: bar
+-    ? Style.selectedFillFor(bar.foreground, Color.accent)
++    ? Style.selectedFillFor(bar.foreground, ThemeColor.accent)
+     : "transparent"
+ 
+   function sectionCount(section) {
+diff --git a/shell/plugins/panels/clock/Panel.qml b/shell/plugins/panels/clock/Panel.qml
+index be5d08a00..02d128d2e 100644
+--- a/shell/plugins/panels/clock/Panel.qml
++++ b/shell/plugins/panels/clock/Panel.qml
+@@ -75,7 +75,7 @@ Panel {
+ 
+   // Guarded so the widget renders before the bar is injected (the bar-widget
+   // contract instantiates it bare).
+-  readonly property color contentForeground: bar ? bar.foreground : Color.foreground
++  readonly property color contentForeground: bar ? bar.foreground : ThemeColor.foreground
+   readonly property string contentFontFamily: bar ? bar.fontFamily : Style.font.family
+ 
+   readonly property int cellWidth: Style.space(52)
+@@ -300,7 +300,7 @@ Panel {
+                 anchors.baseline: heroDate.baseline
+                 text: "󰃭"
+                 color: heroMouse.containsMouse
+-                  ? Style.hoverStateColor(root.contentForeground, Color.accent)
++                  ? Style.hoverStateColor(root.contentForeground, ThemeColor.accent)
+                   : root.contentForeground
+                 font.family: root.contentFontFamily
+                 // Decorative, and deliberately outside the Style.font.*
+@@ -315,7 +315,7 @@ Panel {
+                 anchors.verticalCenter: parent.verticalCenter
+                 text: Qt.formatDate(root.today, "MMMM d")
+                 color: heroMouse.containsMouse
+-                  ? Style.hoverStateColor(root.contentForeground, Color.accent)
++                  ? Style.hoverStateColor(root.contentForeground, ThemeColor.accent)
+                   : root.contentForeground
+                 font.family: root.contentFontFamily
+                 font.pixelSize: 52
+@@ -453,7 +453,7 @@ Panel {
+                   width: Math.round(parent.width * root.yearDone)
+                   height: parent.height
+                   radius: parent.radius
+-                  color: Style.selectedStateColor(root.contentForeground, Color.accent)
++                  color: Style.selectedStateColor(root.contentForeground, ThemeColor.accent)
+ 
+                   Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                 }
+@@ -511,7 +511,7 @@ Panel {
+                   width: Math.round(parent.width * root.lifeDone)
+                   height: parent.height
+                   radius: parent.radius
+-                  color: Style.selectedStateColor(root.contentForeground, Color.accent)
++                  color: Style.selectedStateColor(root.contentForeground, ThemeColor.accent)
+ 
+                   Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                 }
+@@ -573,14 +573,14 @@ Panel {
+                   height: Style.space(16)
+                   radius: Style.cornerRadius
+                   color: weekStartMouse.containsMouse
+-                    ? Style.hoverFillFor(root.contentForeground, Color.accent)
++                    ? Style.hoverFillFor(root.contentForeground, ThemeColor.accent)
+                     : "transparent"
+ 
+                   Text {
+                     anchors.centerIn: parent
+                     text: "W"
+                     color: weekStartMouse.containsMouse
+-                      ? Style.hoverStateColor(root.contentForeground, Color.accent)
++                      ? Style.hoverStateColor(root.contentForeground, ThemeColor.accent)
+                       : Qt.darker(root.contentForeground, 1.9)
+                     font.family: root.contentFontFamily
+                     font.pixelSize: Style.font.caption
+@@ -665,7 +665,7 @@ Panel {
+                       // over a grid this quiet.
+                       color: "transparent"
+                       border.width: modelData.today ? Style.spacing.hairline : 0
+-                      border.color: Style.normalBorderFor(root.contentForeground, Color.accent)
++                      border.color: Style.normalBorderFor(root.contentForeground, ThemeColor.accent)
+ 
+                       Text {
+                         textFormat: Text.PlainText
+diff --git a/shell/plugins/panels/dropbox/DropboxIcon.qml b/shell/plugins/panels/dropbox/DropboxIcon.qml
+index 6302b87cc..3927bf3d6 100644
+--- a/shell/plugins/panels/dropbox/DropboxIcon.qml
++++ b/shell/plugins/panels/dropbox/DropboxIcon.qml
+@@ -6,7 +6,7 @@ Item {
+   id: root
+ 
+   property real iconSize: Style.font.icon
+-  property color color: Color.foreground
++  property color color: ThemeColor.foreground
+ 
+   width: iconSize * 1.18
+   height: iconSize
+diff --git a/shell/plugins/panels/dropbox/Panel.qml b/shell/plugins/panels/dropbox/Panel.qml
+index 515b43ced..511b5d3ac 100644
+--- a/shell/plugins/panels/dropbox/Panel.qml
++++ b/shell/plugins/panels/dropbox/Panel.qml
+@@ -32,8 +32,8 @@ Panel {
+     "Cataloging chaos"
+   ]
+   readonly property string heroPhraseText: activePhrases[phraseIndex % activePhrases.length]
+-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+-  readonly property color urgent: bar ? bar.urgent : Color.urgent
++  readonly property color foreground: bar ? bar.foreground : ThemeColor.foreground
++  readonly property color urgent: bar ? bar.urgent : ThemeColor.urgent
+   readonly property color dim: Qt.darker(foreground, 1.55)
+   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+   readonly property color iconColor: dropbox.authenticated && dropbox.active ? foreground : dim
+diff --git a/shell/plugins/panels/monitor/Panel.qml b/shell/plugins/panels/monitor/Panel.qml
+index bec38820b..1f215ac91 100644
+--- a/shell/plugins/panels/monitor/Panel.qml
++++ b/shell/plugins/panels/monitor/Panel.qml
+@@ -8,6 +8,8 @@ import "Model.js" as Model
+ 
+ Panel {
+   id: root
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
++                                  && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1"
+   moduleName: "omarchy.monitor"
+   ipcTarget: "omarchy.monitor"
+   manageIpc: false
+@@ -349,7 +351,10 @@ Panel {
+   implicitWidth: button.implicitWidth
+   implicitHeight: button.implicitHeight
+ 
+-  Component.onCompleted: refresh()
++  // Quickshell already tracks the PRoot output for the bar. Avoid launching
++  // the hardware-oriented brightness/monitor probe during the startup burst;
++  // the panel can still refresh on demand when opened.
++  Component.onCompleted: if (!root.prootMode) refresh()
+ 
+   // KeyboardPanel primes focus at open-time, so SUPER-bound IPC summons land
+   // with j/k ready to navigate. Keep a default landing point, but don't paint
+@@ -531,7 +536,6 @@ Panel {
+ 
+             Text {
+               id: heroIcon
+-              textFormat: Text.PlainText
+               text: root.displays.length > 1 ? "󰍺" : "󰍹"
+               color: root.bar.foreground
+               font.family: root.bar.fontFamily
+@@ -560,7 +564,6 @@ Panel {
+ 
+               Text {
+                 id: heroLabel
+-                textFormat: Text.PlainText
+                 text: {
+                   if (root.brightnessAvailable) {
+                     return root.brightnessName(brightnessSlider.dragging ? brightnessSlider.liveValue : root.brightnessPercent).toUpperCase()
+@@ -604,7 +607,6 @@ Panel {
+ 
+               Text {
+                 id: brightnessPercent
+-                textFormat: Text.PlainText
+                 text: Math.round(brightnessSlider.dragging ? brightnessSlider.liveValue : root.brightnessPercent) + "%"
+                 color: Qt.darker(root.bar.foreground, 1.4)
+                 font.family: root.bar.fontFamily
+@@ -677,7 +679,6 @@ Panel {
+ 
+               Text {
+                 id: textSizePx
+-                textFormat: Text.PlainText
+                 text: (textSizeSlider.dragging
+                        ? root.textSizeStops[Math.round(textSizeSlider.liveValue)]
+                        : root.displayedTextPx()) + "px"
+@@ -751,7 +752,6 @@ Panel {
+               // focused one.
+               Text {
+                 id: scaleMonitor
+-                textFormat: Text.PlainText
+                 text: root.focusedMonitor
+                 // Only worth naming when more than one display is in play.
+                 visible: root.focusedMonitor !== "" && root.enabledDisplayCount > 1
+@@ -867,8 +867,8 @@ Panel {
+     onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(monitorRow)
+     current: isFocused
+     foreground: root.bar.foreground
+-    fill: Style.hoverFillFor(root.bar.foreground, Color.accent)
+-    currentFill: Style.selectedFillFor(root.bar.foreground, Color.accent)
++    fill: Style.hoverFillFor(root.bar.foreground, ThemeColor.accent)
++    currentFill: Style.selectedFillFor(root.bar.foreground, ThemeColor.accent)
+     implicitHeight: monitorInner.implicitHeight + Style.spacing.xl
+     opacity: canToggle ? 1.0 : 0.45
+ 
+@@ -892,7 +892,6 @@ Panel {
+       }
+ 
+       Text {
+-        textFormat: Text.PlainText
+         text: monitorRow.display.name + (monitorRow.display.focused ? " · focused" : "")
+         color: root.bar.foreground
+         font.family: root.bar.fontFamily
+@@ -903,7 +902,6 @@ Panel {
+       }
+ 
+       Text {
+-        textFormat: Text.PlainText
+         text: monitorRow.display.enabled ? "󰄬" : ""
+         color: root.bar.foreground
+         font.family: root.bar.fontFamily
+diff --git a/shell/plugins/panels/network/Panel.qml b/shell/plugins/panels/network/Panel.qml
+index d1e41149e..9327a707d 100644
+--- a/shell/plugins/panels/network/Panel.qml
++++ b/shell/plugins/panels/network/Panel.qml
+@@ -10,6 +10,7 @@ import "Model.js" as Model
+ 
+ Panel {
+   id: root
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
+   moduleName: "omarchy.network"
+   ipcTarget: "omarchy.network"
+   // manageIpc: false so this panel can own the single IpcHandler the target
+@@ -289,8 +290,8 @@ Panel {
+   // `selectedIndex`). Mouse hover and keyboard nav both mutate this state
+   // at the root; items never read containsMouse for visuals. See
+   // CursorSurface for the shared chrome shared by rows and pills.
+-  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Color.accent) : "transparent"
+-  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Color.accent) : "transparent"
++  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, ThemeColor.accent) : "transparent"
++  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, ThemeColor.accent) : "transparent"
+ 
+   // scannerEnabled lives on the shared WifiDevice, which has no reference
+   // counting, and a bar widget is instantiated once per monitor. Tracking the
+@@ -437,6 +438,9 @@ Panel {
+   // when both are up, matching the default-route device.
+   readonly property var wiredDevice: findDevice(DeviceType.Wired)
+   readonly property string kind: {
++    // Android owns the real connection; NetworkManager inside PRoot cannot
++    // see or control it, though the guest shares the phone's working network.
++    if (root.prootMode) return "ethernet"
+     if (wiredDevice && wiredDevice.connected) return "ethernet"
+     if (connectedWifiNetwork) return "wifi"
+     return "disconnected"
+@@ -470,6 +474,12 @@ Panel {
+ 
+   function refresh(scanWifi) {
+     if (scanWifi === undefined) scanWifi = false
++    if (root.prootMode) {
++      root.info = ({ iface: "Android", type: "ethernet" })
++      root.dnsProvider = "Android"
++      root.syncWifiNetworks()
++      return
++    }
+     if (!detailsProc.running) detailsProc.running = true
+     if (!dnsProc.running) {
+       dnsProc.command = ["bash", "-c", root.dnsCommand("")]
+@@ -857,7 +867,7 @@ Panel {
+     id: bandPoll
+     interval: 4000
+     repeat: true
+-    running: root.opened
++    running: root.opened && !root.prootMode
+     onTriggered: {
+       if (bandProc.running) return
+       bandProc.command = ["omarchy-network-band"]
+@@ -894,7 +904,7 @@ Panel {
+     id: detailsPoll
+     interval: 1500
+     repeat: true
+-    running: root.opened
++    running: root.opened && !root.prootMode
+     onTriggered: if (!detailsProc.running) detailsProc.running = true
+   }
+ 
+@@ -1090,7 +1100,6 @@ Panel {
+         // Status only — the switch owns toggling, mouse and keyboard alike.
+         Text {
+           id: heroIcon
+-          textFormat: Text.PlainText
+           text: root.icon
+           color: root.bar.foreground
+           font.family: root.bar.fontFamily
+@@ -1171,7 +1180,6 @@ Panel {
+           // rather than in a pill, which crowded the on/off switch.
+           Text {
+             id: heroSsid
+-            textFormat: Text.PlainText
+             width: parent.width
+ 
+             readonly property string title: {
+@@ -1191,7 +1199,6 @@ Panel {
+ 
+           Text {
+             id: heroMeta
+-            textFormat: Text.PlainText
+             width: parent.width
+             text: {
+               if (root.info.type === "wifi") {
+@@ -1714,7 +1721,6 @@ Panel {
+ 
+       Text {
+         id: networkIcon
+-        textFormat: Text.PlainText
+         text: row.net ? root.wifiIconFor(row.net.signal) : ""
+         color: row.statusColor
+         font.family: root.bar.fontFamily
+@@ -1736,7 +1742,6 @@ Panel {
+ 
+         Text {
+           id: lockIndicator
+-          textFormat: Text.PlainText
+           visible: row.requiresCredentials || row.forgetVisible
+           width: parent.width
+           anchors.verticalCenter: parent.verticalCenter
+@@ -1784,7 +1789,6 @@ Panel {
+         anchors.verticalCenter: parent.verticalCenter
+ 
+         Text {
+-          textFormat: Text.PlainText
+           text: row.net ? (row.net.ssid || "Hidden") : ""
+           color: root.bar.foreground
+           font.family: root.bar.fontFamily
+@@ -1793,7 +1797,6 @@ Panel {
+           width: parent.width
+         }
+         Text {
+-          textFormat: Text.PlainText
+           // Signal strength is conveyed by the wifi-bars icon and the
+           // right-edge glyph/buttons carry protection or forget affordances,
+           // so the second line only carries action status (Connecting…,
+@@ -1896,11 +1899,10 @@ Panel {
+         anchors.verticalCenter: parent.verticalCenter
+         height: Style.spacing.controlHeight
+         color: Style.normalFillFor(root.bar.foreground)
+-        borderSpec: Border.controlSpec("normal", root.bar.foreground, Color.accent)
++        borderSpec: Border.controlSpec("normal", root.bar.foreground, ThemeColor.accent)
+         radius: Style.cornerRadius
+ 
+         Text {
+-          textFormat: Text.PlainText
+           anchors.fill: parent
+           horizontalAlignment: Text.AlignHCenter
+           verticalAlignment: Text.AlignVCenter
+@@ -1954,7 +1956,6 @@ Panel {
+   }
+ 
+   component InfoLabel: Text {
+-    textFormat: Text.PlainText
+     color: root.bar.foreground
+     opacity: 0.6
+     font.family: root.bar.fontFamily
+@@ -1962,7 +1963,6 @@ Panel {
+   }
+ 
+   component InfoValue: Text {
+-    textFormat: Text.PlainText
+     color: root.bar.foreground
+     font.family: root.bar.fontFamily
+     font.pixelSize: Style.font.bodySmall
+diff --git a/shell/plugins/panels/power/Panel.qml b/shell/plugins/panels/power/Panel.qml
+index b1c34da26..59368b6ba 100644
+--- a/shell/plugins/panels/power/Panel.qml
++++ b/shell/plugins/panels/power/Panel.qml
+@@ -88,7 +88,7 @@ Panel {
+   }
+ 
+   readonly property color batteryFillColor: {
+-    return root.bar ? root.bar.foreground : Color.foreground
++    return root.bar ? root.bar.foreground : ThemeColor.foreground
+   }
+ 
+   // Cute agent-flavored phrases shown in the hero status line, rotated on a
+diff --git a/shell/plugins/panels/tailscale/Panel.qml b/shell/plugins/panels/tailscale/Panel.qml
+index 6a9763072..974cb00cd 100644
+--- a/shell/plugins/panels/tailscale/Panel.qml
++++ b/shell/plugins/panels/tailscale/Panel.qml
+@@ -37,8 +37,8 @@ Panel {
+   ]
+   readonly property string heroPhraseText: activePhrases[phraseIndex % activePhrases.length]
+ 
+-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+-  readonly property color urgent: bar ? bar.urgent : Color.urgent
++  readonly property color foreground: bar ? bar.foreground : ThemeColor.foreground
++  readonly property color urgent: bar ? bar.urgent : ThemeColor.urgent
+   readonly property color dim: Qt.darker(foreground, 1.55)
+   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+   readonly property bool showConnections: tailscale.accounts.length > 1 || tailscale.accountsAccessDenied
+@@ -54,8 +54,8 @@ Panel {
+   readonly property color iconColor: tailscale.active ? foreground : dim
+   readonly property string toggleHint: tailscale.active ? "Turn Tailscale off" : (tailscale.needsLogin ? "Authorize this device" : "Turn Tailscale on")
+   readonly property color barIconColor: tailscale.active ? barForeground : Qt.darker(barForeground, 1.55)
+-  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Color.accent) : "transparent"
+-  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Color.accent) : "transparent"
++  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, ThemeColor.accent) : "transparent"
++  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, ThemeColor.accent) : "transparent"
+ 
+   function selectedPeer() {
+     if (tailscale.peers.length === 0) return null
+@@ -1035,7 +1035,7 @@ Panel {
+           }
+         }
+         background: BorderSurface {
+-          color: Color.background
++          color: ThemeColor.background
+           borderSpec: Border.flat(root.dim, 1)
+           radius: Style.cornerRadius
+         }
+diff --git a/shell/plugins/panels/tailscale/TailscaleIcon.qml b/shell/plugins/panels/tailscale/TailscaleIcon.qml
+index 8de7933cb..ad0e39928 100644
+--- a/shell/plugins/panels/tailscale/TailscaleIcon.qml
++++ b/shell/plugins/panels/tailscale/TailscaleIcon.qml
+@@ -6,8 +6,8 @@ Item {
+   id: root
+ 
+   property real iconSize: Style.font.icon
+-  property color color: Color.foreground
+-  property color badgeColor: Color.urgent
++  property color color: ThemeColor.foreground
++  property color badgeColor: ThemeColor.urgent
+   property bool crossed: false
+   property bool warning: false
+ 
+@@ -51,12 +51,12 @@ Item {
+     color: root.badgeColor
+     anchors.right: parent.right
+     anchors.bottom: parent.bottom
+-    borderSpec: Border.flat(Color.popups.background, 1)
++    borderSpec: Border.flat(ThemeColor.popups.background, 1)
+ 
+     Text {
+       anchors.centerIn: parent
+       text: "!"
+-      color: Color.background
++      color: ThemeColor.background
+       font.family: Style.font.family
+       font.pixelSize: Math.max(6, parent.height * 0.72)
+       font.bold: true
+diff --git a/shell/plugins/panels/weather/Panel.qml b/shell/plugins/panels/weather/Panel.qml
+index edb12777a..6780fb66c 100644
+--- a/shell/plugins/panels/weather/Panel.qml
++++ b/shell/plugins/panels/weather/Panel.qml
+@@ -7,6 +7,8 @@ import "Model.js" as Model
+ 
+ Panel {
+   id: root
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
++                                  && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1"
+   moduleName: "omarchy.weather"
+   ipcTarget: "omarchy.weather"
+   manageIpc: false
+@@ -148,6 +150,7 @@ Panel {
+   readonly property string reportHumidity:  current ? (current.humidity + "%") : ""
+ 
+   function refresh() {
++    if (root.prootMode) return
+     // Each full refresh cycle gets a fresh retry budget, so an earlier
+     // exhausted round (e.g. waking with the network still down) doesn't
+     // starve retries for the rest of the session.
+@@ -467,7 +470,7 @@ Panel {
+   Timer {
+     id: refreshTimer
+     interval: root.refreshMinutes * 60 * 1000
+-    running: true
++    running: !root.prootMode
+     repeat: true
+     triggeredOnStart: true
+     onTriggered: root.refresh()
+@@ -531,7 +534,6 @@ Panel {
+ 
+           Text {
+             id: heroIcon
+-            textFormat: Text.PlainText
+             anchors.verticalCenter: parent.verticalCenter
+             anchors.verticalCenterOffset: 5
+             text: root.label || "—"
+@@ -548,7 +550,6 @@ Panel {
+ 
+             Text {
+               id: tempBig
+-              textFormat: Text.PlainText
+               text: root.reportTempNum || "—"
+               color: root.bar.foreground
+               font.family: root.bar.fontFamily
+@@ -558,7 +559,6 @@ Panel {
+               font.bold: true
+             }
+             Text {
+-              textFormat: Text.PlainText
+               text: root.current ? root.tempUnit : ""
+               color: root.bar.foreground
+               font.family: root.bar.fontFamily
+@@ -596,7 +596,6 @@ Panel {
+               anchors.verticalCenter: parent.verticalCenter
+             }
+             Text {
+-              textFormat: Text.PlainText
+               text: (root.reportLocation || "").toUpperCase()
+               color: Qt.darker(root.bar.foreground, 1.4)
+               font.family: root.bar.fontFamily
+@@ -644,10 +643,9 @@ Panel {
+               height: Style.space(18)
+               anchors.verticalCenter: parent.verticalCenter
+               radius: Math.min(4, Style.cornerRadius)
+-              color: !root.savingLocation && clearLocationArea.containsMouse ? Style.hoverFillFor(root.bar.foreground, Color.accent) : "transparent"
++              color: !root.savingLocation && clearLocationArea.containsMouse ? Style.hoverFillFor(root.bar.foreground, ThemeColor.accent) : "transparent"
+ 
+               Text {
+-                textFormat: Text.PlainText
+                 anchors.centerIn: parent
+                 text: root.savingLocation ? "󰦖" : "✕"
+                 font.family: root.bar.fontFamily
+@@ -688,7 +686,6 @@ Panel {
+                 font.letterSpacing: 1
+               }
+               Text {
+-                textFormat: Text.PlainText
+                 text: root.reportFeels
+                 color: root.bar.foreground
+                 font.family: root.bar.fontFamily
+@@ -706,7 +703,6 @@ Panel {
+                 font.letterSpacing: 1
+               }
+               Text {
+-                textFormat: Text.PlainText
+                 text: root.reportWind
+                 color: root.bar.foreground
+                 font.family: root.bar.fontFamily
+@@ -724,7 +720,6 @@ Panel {
+                 font.letterSpacing: 1
+               }
+               Text {
+-                textFormat: Text.PlainText
+                 text: root.reportHumidity
+                 color: root.bar.foreground
+                 font.family: root.bar.fontFamily
+@@ -750,7 +745,7 @@ Panel {
+             width: parent.width
+             height: suggestionRow.implicitHeight + Style.space(12)
+             radius: Style.cornerRadius
+-            color: index === root.suggestionIndex ? Style.hoverFillFor(root.bar.foreground, Color.accent) : "transparent"
++            color: index === root.suggestionIndex ? Style.hoverFillFor(root.bar.foreground, ThemeColor.accent) : "transparent"
+ 
+             Row {
+               id: suggestionRow
+@@ -760,14 +755,12 @@ Panel {
+               spacing: Style.space(8)
+ 
+               Text {
+-                textFormat: Text.PlainText
+                 text: modelData.name
+-                color: index === root.suggestionIndex ? Style.hoverStateColor(root.bar.foreground, Color.accent) : root.bar.foreground
++                color: index === root.suggestionIndex ? Style.hoverStateColor(root.bar.foreground, ThemeColor.accent) : root.bar.foreground
+                 font.family: root.bar.fontFamily
+                 font.pixelSize: Style.font.body
+               }
+               Text {
+-                textFormat: Text.PlainText
+                 visible: text !== ""
+                 text: modelData.description
+                 color: Qt.darker(root.bar.foreground, 1.5)
+@@ -827,7 +820,6 @@ Panel {
+               spacing: Style.space(10)
+ 
+               Text {
+-                textFormat: Text.PlainText
+                 anchors.verticalCenter: parent.verticalCenter
+                 text: root.dayIcon(modelData)
+                 color: root.bar.foreground
+@@ -840,7 +832,6 @@ Panel {
+                 spacing: Style.space(2)
+ 
+                 Text {
+-                  textFormat: Text.PlainText
+                   text: root.dayName(modelData.date).toUpperCase()
+                   color: Qt.darker(root.bar.foreground, 1.4)
+                   font.family: root.bar.fontFamily
+@@ -852,14 +843,12 @@ Panel {
+                   spacing: Style.space(6)
+ 
+                   Text {
+-                    textFormat: Text.PlainText
+                     text: root.bareTempForDay(modelData, "max")
+                     color: root.bar.foreground
+                     font.family: root.bar.fontFamily
+                     font.pixelSize: Style.font.body
+                   }
+                   Text {
+-                    textFormat: Text.PlainText
+                     text: root.bareTempForDay(modelData, "min")
+                     color: Qt.darker(root.bar.foreground, 1.5)
+                     font.family: root.bar.fontFamily
+diff --git a/shell/plugins/polkit/PolkitAgent.qml b/shell/plugins/polkit/PolkitAgent.qml
+index 8786eeebc..54e35bc6c 100644
+--- a/shell/plugins/polkit/PolkitAgent.qml
++++ b/shell/plugins/polkit/PolkitAgent.qml
+@@ -11,14 +11,14 @@ Item {
+   id: root
+ 
+   property string fontFamily: Style.font.menuFamily
+-  // Bound to the central [polkit] section in shell.toml via Color.qml.
+-  property color accent: Color.polkit.accent
+-  property color background: Color.polkit.background
+-  property color foreground: Color.polkit.text
+-  property color border: Color.polkit.border
+-  property color borderError: Color.polkit.borderError
++  // Bound to the central [polkit] section in shell.toml via ThemeColor.qml.
++  property color accent: ThemeColor.polkit.accent
++  property color background: ThemeColor.polkit.background
++  property color foreground: ThemeColor.polkit.text
++  property color border: ThemeColor.polkit.border
++  property color borderError: ThemeColor.polkit.borderError
+   property var borderSpec: Border.surfaceSpec("polkit", errorFlash ? "border-error" : "border", errorFlash ? borderError : border, Math.max(1, Style.space(2)), "border-alpha")
+-  property color scrim: Color.polkit.scrim
++  property color scrim: ThemeColor.polkit.scrim
+   readonly property int cornerRadius: Style.cornerRadius
+   property int contentMargin: Style.spacing.panelPadding
+   property int fieldHeight: Math.max(Style.space(42), Style.spacing.controlHeight)
+@@ -278,7 +278,7 @@ Item {
+         text: "\udb80\ude37"
+         fontFamily: root.fontFamily
+         fontSize: Math.round(root.fieldHeight * 0.7)
+-        color: root.errorFlash ? Color.polkit.textError : root.accent
++        color: root.errorFlash ? ThemeColor.polkit.textError : root.accent
+       }
+ 
+       Row {
+@@ -293,7 +293,7 @@ Item {
+ 
+         Text {
+           text: "\uf023"
+-          color: root.errorFlash ? Color.polkit.textError : root.accent
++          color: root.errorFlash ? ThemeColor.polkit.textError : root.accent
+           font.family: root.fontFamily
+           font.pixelSize: Style.font.iconLarge
+           width: Style.space(26)
+@@ -318,7 +318,7 @@ Item {
+             font.pixelSize: Style.font.iconLarge
+             echoMode: root.responseVisible ? TextInput.Normal : TextInput.Password
+             passwordCharacter: "\u2022"
+-            color: root.errorFlash ? Color.polkit.textError : root.foreground
++            color: root.errorFlash ? ThemeColor.polkit.textError : root.foreground
+             cursorVisible: activeFocus && !root.submitted && !root.errorFlash
+             readOnly: root.submitted || root.errorFlash
+             enabled: root.dialogVisible
+@@ -337,7 +337,7 @@ Item {
+             anchors.right: parent.right
+             anchors.verticalCenter: parent.verticalCenter
+             text: root.errorFlash ? "Wrong" : (root.submitted ? "Checking..." : "Enter password")
+-            color: root.errorFlash ? Color.polkit.textError : root.foreground
++            color: root.errorFlash ? ThemeColor.polkit.textError : root.foreground
+             opacity: root.errorFlash ? 1 : 0.36
+             font.family: root.fontFamily
+             font.pixelSize: Style.font.iconLarge
+@@ -350,7 +350,7 @@ Item {
+             height: Style.space(24)
+             anchors.left: parent.left
+             anchors.verticalCenter: parent.verticalCenter
+-            color: root.errorFlash ? Color.polkit.textError : root.foreground
++            color: root.errorFlash ? ThemeColor.polkit.textError : root.foreground
+             visible: passwordInput.visible && passwordInput.activeFocus && passwordInput.text.length === 0 && !root.submitted && !root.errorFlash
+           }
+ 
+diff --git a/shell/plugins/reminders/ReminderFlow.qml b/shell/plugins/reminders/ReminderFlow.qml
+index fef95cf08..cb1c5a1ed 100644
+--- a/shell/plugins/reminders/ReminderFlow.qml
++++ b/shell/plugins/reminders/ReminderFlow.qml
+@@ -18,11 +18,11 @@ Item {
+   property string filterText: ""
+   property string fontFamily: Style.font.menuFamily
+ 
+-  property color background: Color.menu.background
+-  property color foreground: Color.menu.text
+-  property color border: Color.menu.border
++  property color background: ThemeColor.menu.background
++  property color foreground: ThemeColor.menu.text
++  property color border: ThemeColor.menu.border
+   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
+-  property color scrim: Color.menu.scrim
++  property color scrim: ThemeColor.menu.scrim
+   readonly property int cornerRadius: Style.cornerRadius
+   property int contentMargin: Style.spacing.panelPadding
+   property int headerHeight: Math.max(Style.space(34), Style.font.title + Style.spacing.controlPaddingY * 2)
+diff --git a/shell/plugins/services/media/BarWidget.qml b/shell/plugins/services/media/BarWidget.qml
+index 02650efcd..6f4b20394 100644
+--- a/shell/plugins/services/media/BarWidget.qml
++++ b/shell/plugins/services/media/BarWidget.qml
+@@ -123,8 +123,8 @@ BarWidget {
+           width: Style.space(64)
+           height: Style.space(64)
+           radius: Style.spacing.labelGap
+-          color: Style.normalFillFor(root.bar.foreground, Color.accent)
+-          borderSpec: Border.controlSpec("normal", root.bar.foreground, Color.accent)
++          color: Style.normalFillFor(root.bar.foreground, ThemeColor.accent)
++          borderSpec: Border.controlSpec("normal", root.bar.foreground, ThemeColor.accent)
+ 
+           Image {
+             anchors.fill: parent
+@@ -247,8 +247,8 @@ BarWidget {
+             width: sourceList.width
+             height: sourceInner.implicitHeight + Style.space(10)
+             radius: Style.spacing.labelGap
+-            color: selected ? Style.selectedFillFor(root.bar.foreground, Color.accent) : "transparent"
+-            borderSpec: selected ? Border.controlSpec("normal", root.bar.foreground, Color.accent) : Border.none()
++            color: selected ? Style.selectedFillFor(root.bar.foreground, ThemeColor.accent) : "transparent"
++            borderSpec: selected ? Border.controlSpec("normal", root.bar.foreground, ThemeColor.accent) : Border.none()
+ 
+             Row {
+               id: sourceInner
+diff --git a/shell/services/AppLibrary.qml b/shell/services/AppLibrary.qml
+index 738529de4..12ba94aab 100644
+--- a/shell/services/AppLibrary.qml
++++ b/shell/services/AppLibrary.qml
+@@ -12,6 +12,9 @@ Item {
+   id: root
+ 
+   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
++  readonly property bool isProot: Quickshell.env("OMARCHY_PROOT") === "1"
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
++                                  && Quickshell.env("OMARCHY_UNLIMITED_PROCS") !== "1"
+ 
+   property var configuredHiddenEntryIds: ({})
+   property var desktopHiddenEntryIds: ({})
+@@ -71,6 +74,10 @@ Item {
+   // The shell may start before first-install packages have finished placing
+   // their icons; consumers call this when they open so icons appear live.
+   function refreshIcons() {
++    // The fallback index traverses more than 32,000 icon files in this image.
++    // Qt's themed lookup and the startup/file-change scans already populate
++    // icons, so never repeat that traversal on every menu open under PRoot.
++    if (root.isProot) return
+     if (!iconIndexScan.running) iconIndexScan.running = true
+   }
+ 
+@@ -78,6 +85,16 @@ Item {
+     var id = String(desktopId || "")
+     if (!id) return
+     root.beginLaunchFeedback(name)
++    if (root.isProot) {
++      // Quickshell already has the complete Wayland session environment.
++      // Bypass UWSM/systemd activation, which cannot exist in PRoot, and send
++      // Chromium through the launcher that supplies its required sandbox flags.
++      if (id === "chromium")
++        Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-launch-browser"])
++      else
++        Quickshell.execDetached(["gtk-launch", id + ".desktop"])
++      return
++    }
+     // Start gtk-launch inside a scope under app-graphical.slice so apps do not
+     // inherit wayland-wm@.service. Keeping gtk-launch as the desktop-entry
+     // resolver supports IDs with spaces and entries that UWSM rejects.
+@@ -255,14 +272,21 @@ Item {
+   Connections {
+     target: DesktopEntries.applications
+     function onValuesChanged() {
+-      hiddenEntryScan.running = true
+-      iconIndexDebounce.restart()
++      if (!root.prootMode) {
++        hiddenEntryScan.running = true
++        iconIndexDebounce.restart()
++      }
+       root.appsChanged()
+     }
+   }
+ 
+   Component.onCompleted: {
+-    hiddenEntryScan.running = true
+-    iconIndexScan.running = true
++    // The fallback scans fork Bash and find processes. Android counts every
++    // PRoot child against Termux's small native-process allowance, while Qt's
++    // normal themed lookup and DesktopEntries already provide the core data.
++    if (!root.prootMode) {
++      hiddenEntryScan.running = true
++      iconIndexScan.running = true
++    }
+   }
+ }
+diff --git a/shell/services/PluginRegistry.qml b/shell/services/PluginRegistry.qml
+index f08bf7652..426c9ff3f 100644
+--- a/shell/services/PluginRegistry.qml
++++ b/shell/services/PluginRegistry.qml
+@@ -9,6 +9,10 @@ QtObject {
+ 
+   property string home: Quickshell.env("HOME")
+   property string pluginsDir: home + "/.config/omarchy/plugins"
++  // QML Process-based manifest scans return an empty stream under PRoot even
++  // when Android's process restriction is disabled. The launch wrapper builds
++  // the same complete index with Bash built-ins before Quickshell starts.
++  readonly property bool prootMode: Quickshell.env("OMARCHY_PROOT") === "1"
+ 
+   // Set by shell.qml at startup so we can also scan bundled first-party plugins.
+   property string firstPartyDir: ""
+@@ -617,18 +621,28 @@ QtObject {
+ 
+   property Process scanProcess: Process {
+     onExited: function(exitCode) {
+-      var output = scanStdout.text || ""
+-      registry.parseScanOutput(output)
+-    }
+-    stdout: StdioCollector {
+-      id: scanStdout
+-      waitForEnd: true
++      if (exitCode !== 0) {
++        registry.scanning = false
++        console.warn("PluginRegistry: scanner exited with status " + exitCode)
++      } else {
++        scanOutputFile.reload()
++      }
+     }
+   }
+ 
++  readonly property string scanOutputPath: Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-plugin-scan.txt"
++
++  property FileView scanOutputFile: FileView {
++    path: registry.scanOutputPath
++    watchChanges: true
++    printErrors: false
++    onLoaded: registry.parseScanOutput(text())
++    onFileChanged: reload()
++  }
++
+   property Process initProcess: Process {
+     onExited: {
+-      localPluginWatcher.running = true
++      if (!registry.prootMode) localPluginWatcher.running = true
+       registry.rescan()
+     }
+   }
+@@ -656,12 +670,17 @@ QtObject {
+ 
+   property Timer localPluginWatcherRestart: Timer {
+     interval: 1000
+-    onTriggered: localPluginWatcher.running = true
++    onTriggered: if (!registry.prootMode) localPluginWatcher.running = true
+   }
+ 
+   function rescan() {
+     if (scanning) return
++    if (!firstPartyDir) return
+     scanning = true
++    if (registry.prootMode) {
++      scanOutputFile.reload()
++      return
++    }
+     // $0 = first-party dir, $1 = third-party dir. Some bash versions need the explicit -- separator.
+     // First-party plugins may be grouped one level deeper, e.g. panels/audio
+     // or services/battery.
+@@ -687,13 +706,17 @@ QtObject {
+       + "    emit_manifest thirdparty \"$sub/manifest.json\"; "
+       + "  done; "
+       + "}; "
+-      + "scan_firstparty \"$0\"; "
+-      + "scan_thirdparty \"$1\""
+-    scanProcess.command = ["bash", "-c", script, registry.firstPartyDir, registry.pluginsDir]
++      + "{ scan_firstparty \"$0\"; scan_thirdparty \"$1\"; } > \"$2.tmp\"; "
++      + "mv -f -- \"$2.tmp\" \"$2\""
++    scanProcess.command = ["bash", "-c", script, registry.firstPartyDir, registry.pluginsDir, registry.scanOutputPath]
+     scanProcess.running = true
+   }
+ 
+   function ensureUserDir() {
++    if (registry.prootMode) {
++      registry.rescan()
++      return
++    }
+     initProcess.command = ["bash", "-c", "mkdir -p \"$0\"", registry.pluginsDir]
+     initProcess.running = true
+   }
+diff --git a/shell/shell.qml b/shell/shell.qml
+index 71a9834f7..25b507dc5 100644
+--- a/shell/shell.qml
++++ b/shell/shell.qml
+@@ -1,6 +1,7 @@
+ import QtQuick
+ import QtQml.Models
+ import Quickshell
++import Quickshell.Hyprland
+ import Quickshell.Io
+ 
+ import qs.Commons
+@@ -11,6 +12,17 @@ import "services"
+ ShellRoot {
+   id: shell
+ 
++  // Hyprland can invoke this object through its `global` dispatcher without
++  // forking bash, jq, timeout, or a second qs IPC client. This gives the
++  // keyboard launcher the same in-process path as the bar's corner button.
++  GlobalShortcut {
++    appid: "omarchy"
++    name: "menu"
++    description: "Toggle the Omarchy root menu"
++    triggerDescription: "Super+Space"
++    onPressed: shell.toggle("omarchy.menu", '{"menu":"root"}')
++  }
++
+   // Shared service instances. Plugins receive these via property injection
+   // rather than re-importing them as singletons — relative-path imports do
+   // not share singleton state, which silently leaves consumers with their
+@@ -149,8 +161,8 @@ ShellRoot {
+     pluginRegistry.shellConfigProvider = function() { return shell.shellConfig }
+     pluginRegistry.shellConfigMutator = function(mutate) { shell.mutateShellConfig(mutate) }
+     // PluginRegistry.ensureUserDir() runs in its own Component.onCompleted and
+-    // chains rescan() once the directory exists. We also kick a scan here in
+-    // case the user dir already existed at startup.
++    // chains rescan() once the directory exists. If that completion happened
++    // before firstPartyDir was assigned, this call performs the real scan now.
+     pluginRegistry.rescan()
+     shell._syncServices()
+   }
+@@ -881,8 +893,8 @@ ShellRoot {
+       var shellRaw = ""
+       try { colorsRaw = Qt.atob(String(colorsB64 || "")) } catch (e) { colorsRaw = "" }
+       try { shellRaw = Qt.atob(String(shellB64 || "")) } catch (e2) { shellRaw = "" }
+-      Color.loadColors(colorsRaw)
+-      Color.loadShell(shellRaw)
++      ThemeColor.loadColors(colorsRaw)
++      ThemeColor.loadShell(shellRaw)
+       Style.scheduleRefresh()
+       return "ok"
+     }

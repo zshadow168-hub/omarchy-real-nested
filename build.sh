@@ -6,16 +6,20 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 PREFIX=${OMARCHY_REAL_PREFIX:-$HOME/.local/share/omarchy-real}
 WORK=${OMARCHY_REAL_BUILD_DIR:-$(mktemp -d /tmp/omarchy-real-nested.XXXXXX)}
 
-# Pinned in omarchy-android's manifest/components.lock; patches below are plain
-# git diffs against exactly these commits.
+# Pinned in omarchy-android's manifest/components.lock. aquamarine.patch and
+# hyprland.patch are omarchy-android's own format-patches (they add new files);
+# omarchy.patch is a plain git diff. All apply to exactly these commits.
 AQ_REV=a79fb21b2e2a82dd061a6d071802bcf38bd5c383
 HL_REV=5c9377c15f85c50648f35ca5a213754f95b93ca0
 OM_REV=158e8cfb3a03f7b390e4213eaf15edcea0dfaa98
 
-export MAKEFLAGS=${MAKEFLAGS:--j4}
+# Ninja ignores MAKEFLAGS, so the job count is passed to it explicitly. Each
+# Hyprland compile job can take over 1 GB of RAM.
+JOBS=${OMARCHY_REAL_JOBS:-4}
 
 echo "Installing build dependencies"
-pacman -S --needed --noconfirm base-devel cmake ninja git hyprland jq socat foot util-linux
+pacman -S --needed --noconfirm base-devel cmake ninja git hyprland jq socat foot util-linux \
+  vulkan-headers hyprwayland-scanner hyprland-protocols glaze quickshell xdg-terminal-exec
 
 mkdir -p "$PREFIX" "$WORK"
 
@@ -32,11 +36,15 @@ git -C "$WORK/hyprland" apply "$HERE/patches/hyprland.patch"
 
 cmake -S "$WORK/aquamarine" -B "$WORK/aquamarine/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX"
-ninja -C "$WORK/aquamarine/build" install
+ninja -j"$JOBS" -C "$WORK/aquamarine/build" install
 
+# Build Hyprland against the patched Aquamarine just installed, not the
+# system one that the hyprland package pulls in.
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export CMAKE_PREFIX_PATH="$PREFIX${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 cmake -S "$WORK/hyprland" -B "$WORK/hyprland/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX"
-ninja -C "$WORK/hyprland/build" install
+ninja -j"$JOBS" -C "$WORK/hyprland/build" install
 
 if [ ! -d "$PREFIX/share/omarchy" ]; then
   echo "Installing Omarchy shell source at $OM_REV"

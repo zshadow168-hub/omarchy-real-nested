@@ -1,3 +1,18 @@
+From 4e611263e651e344ddd7d001dcb6c4dbc2b1de4a Mon Sep 17 00:00:00 2001
+From: BlackFireAlex <8484750+BlackFireAlex@users.noreply.github.com>
+Date: Sat, 29 Aug 2026 19:32:15 -0700
+Subject: [PATCH] render: carry proven Android KGSL presentation path
+
+---
+ src/managers/ProtocolManager.cpp   |  13 ++-
+ src/protocols/ImageCopyCapture.cpp |  55 +++++----
+ src/protocols/LinuxDMABUF.cpp      |  13 +++
+ src/render/OpenGL.cpp              |  30 ++++-
+ src/render/OpenGL.hpp              |   4 +-
+ src/render/gl/GLRenderbuffer.cpp   | 175 +++++++++++++++++++++++++++++
+ src/render/gl/GLRenderbuffer.hpp   |   7 +-
+ 7 files changed, 267 insertions(+), 30 deletions(-)
+
 diff --git a/src/managers/ProtocolManager.cpp b/src/managers/ProtocolManager.cpp
 index bf20269c..ad010a01 100644
 --- a/src/managers/ProtocolManager.cpp
@@ -232,7 +247,7 @@ index fc0e3456..7768b760 100644
  
          // for the final shader
 diff --git a/src/render/gl/GLRenderbuffer.cpp b/src/render/gl/GLRenderbuffer.cpp
-index 794d0350..8f3b9aa8 100644
+index 794d0350..cdec3c5a 100644
 --- a/src/render/gl/GLRenderbuffer.cpp
 +++ b/src/render/gl/GLRenderbuffer.cpp
 @@ -2,6 +2,7 @@
@@ -342,7 +357,7 @@ index 794d0350..8f3b9aa8 100644
      m_image = g_pHyprOpenGL->createEGLImage(dma);
      if (m_image == EGL_NO_IMAGE_KHR) {
          Log::logger->log(Log::ERR, "rb: createEGLImage failed");
-@@ -71,5 +150,102 @@ void CGLRenderbuffer::bind() {
+@@ -71,5 +150,101 @@ void CGLRenderbuffer::bind() {
  }
  
  void CGLRenderbuffer::unbind() {
@@ -425,7 +440,6 @@ index 794d0350..8f3b9aa8 100644
 +            glReadPixels(x, y, w, h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, destination);
 +            glPixelStorei(GL_PACK_ROW_LENGTH, 0);
 +        }
-+
 +
 +        glPixelStorei(GL_PACK_ALIGNMENT, 4);
 +        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);

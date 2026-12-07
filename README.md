@@ -18,9 +18,10 @@ to make the nested backend work, pinned to the upstream revisions recorded in
 On the phone, inside Arch Linux ARM:
 
 ```sh
-pacman -S --needed --noconfirm base-devel cmake ninja git hyprland jq socat foot util-linux
-# The screensaver effect needs ttfx; on aarch64 the stock AUR package is x86_64-only:
-yay -S hypa-ttfx-bin
+pacman -S --needed --noconfirm base-devel cmake ninja git hyprland jq socat foot util-linux \
+  vulkan-headers hyprwayland-scanner hyprland-protocols glaze quickshell xdg-terminal-exec
+# The screensaver effect needs ttfx; on aarch64 the stock AUR package is
+# x86_64-only, so use hypa-ttfx-bin (see "ttfx under proot" below).
 git clone https://github.com/zshadow168-hub/omarchy-real-nested.git
 cd omarchy-real-nested
 ./build.sh
@@ -35,18 +36,36 @@ What it does, exactly:
 | Step | Pin |
 | --- | --- |
 | `git clone https://github.com/hyprwm/aquamarine.git` | `a79fb21b2e2a82dd061a6d071802bcf38bd5c383` |
-| `patches/aquamarine.patch` | shared-memory presentation, nested configure handling, surfaceless EGL |
+| `patches/aquamarine.patch` | omarchy-android's `0001-wayland-carry-proven-Android-KGSL-buffer-pipeline.patch`: shared-memory presentation, nested configure handling, surfaceless EGL |
 | `git clone https://github.com/hyprwm/Hyprland.git` (+ submodules) | `5c9377c15f85c50648f35ca5a213754f95b93ca0` |
-| `patches/hyprland.patch` | surfaceless EGL init and Android SHM presentation path |
+| `patches/hyprland.patch` | omarchy-android's `0001-render-carry-proven-Android-KGSL-presentation-path.patch`: surfaceless EGL init and Android SHM presentation path |
 | `cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX"` + `ninja install` | for both components |
 | `git clone https://github.com/basecamp/omarchy.git` | `158e8cfb3a03f7b390e4213eaf15edcea0dfaa98` |
 | `patches/omarchy.patch` | proot-safe shell/runtime behaviour |
 
-The patch files are plain `git diff` output against those commits, so you can
+`aquamarine.patch` and `hyprland.patch` are omarchy-android's patches copied
+unchanged (`git format-patch` output, which also adds new files such as
+Aquamarine's `OutputTiming` and SHM/DMA-heap allocators); `omarchy.patch` is a
+plain `git diff`. All apply with `git apply` to the commits above, so you can
 read or verify each change before building. Build logs and the source tree stay
 in a temporary directory printed at the end of `build.sh`; set
-`OMARCHY_REAL_BUILD_DIR` to keep it somewhere specific. `MAKEFLAGS` defaults to
-`-j4` to keep the phone cool.
+`OMARCHY_REAL_BUILD_DIR` to keep it somewhere specific. `OMARCHY_REAL_JOBS`
+(default 4) sets Ninja's parallel jobs; each Hyprland compile job can take over
+1 GB of RAM, so use 2 on a phone with little free memory.
+
+### ttfx under proot
+
+omalauncher's Linux runs as root, which `yay`/`makepkg` refuse, and proot has
+no SysV IPC, so `fakeroot` cannot start. Fetch and build as an unprivileged
+user, then package as root (proot's root is already fake):
+
+```sh
+su alarm -c 'cd /tmp && git clone https://aur.archlinux.org/hypa-ttfx-bin.git && cd hypa-ttfx-bin && makepkg'
+cd /tmp/hypa-ttfx-bin && FAKEROOTKEY=proot makepkg -F && pacman -U ./*.pkg.tar.*
+```
+
+The first `makepkg` verifies the checksums and runs `build()`, then stops at
+the fakeroot step; `-F` runs only `package()` and writes the archive.
 
 After building, open the app and tap **install / refresh default scripts**. It
 writes the exact scripts and config you can read in the pull request, then tap

@@ -1,3 +1,64 @@
+From e3f2a6023ead0eae2381caa8a5ee2e3b8c8db162 Mon Sep 17 00:00:00 2001
+From: BlackFireAlex <8484750+BlackFireAlex@users.noreply.github.com>
+Date: Sat, 29 Aug 2026 19:34:16 -0700
+Subject: [PATCH] wayland: carry proven Android KGSL buffer pipeline
+
+---
+ CMakeLists.txt                                |  12 +-
+ flake.lock                                    |  18 +-
+ include/aquamarine/allocator/Allocator.hpp    |   5 +
+ include/aquamarine/allocator/DMAHeap.hpp      |  55 +++
+ include/aquamarine/allocator/SHM.hpp          |  53 +++
+ include/aquamarine/allocator/Vulkan.hpp       |  63 +++
+ include/aquamarine/backend/DRM.hpp            |  36 +-
+ include/aquamarine/backend/FrameScheduler.hpp |  17 +-
+ include/aquamarine/backend/Wayland.hpp        |  14 +-
+ include/aquamarine/backend/drm/Atomic.hpp     |   4 +
+ include/aquamarine/buffer/Buffer.hpp          |  18 +-
+ include/aquamarine/input/Input.hpp            |   7 +-
+ include/aquamarine/output/Output.hpp          |   4 +
+ nix/overlays.nix                              |   2 +-
+ src/allocator/DMAHeap.cpp                     | 134 +++++++
+ src/allocator/SHM.cpp                         | 125 ++++++
+ src/allocator/Swapchain.cpp                   |  52 ++-
+ src/allocator/Vulkan.cpp                      | 284 +++++++++++++
+ src/backend/Backend.cpp                       |  21 +
+ src/backend/FrameScheduler.cpp                |  24 +-
+ src/backend/Wayland.cpp                       | 289 +++++++++++--
+ src/backend/drm/DRM.cpp                       | 378 ++++++++++++------
+ src/backend/drm/Renderer.cpp                  |   5 +
+ src/backend/drm/impl/Atomic.cpp               | 183 ++++++++-
+ src/backend/drm/impl/Legacy.cpp               |   5 +-
+ src/buffer/Buffer.cpp                         |  59 +++
+ src/include/OutputTiming.hpp                  |  10 +
+ src/output/Output.cpp                         |  12 +
+ src/output/OutputTiming.cpp                   |  25 ++
+ tests/KGSLDMAHeapRenderProbe.cpp              | 147 +++++++
+ tests/KGSLGBMProbe.cpp                        |  45 +++
+ tests/KGSLGLExportProbe.cpp                   |  73 ++++
+ tests/KGSLGLExportWaylandProbe.cpp            | 119 ++++++
+ tests/KGSLGLFormatExportProbe.cpp             |  80 ++++
+ tests/KGSLVulkanEGLRenderProbe.cpp            | 151 +++++++
+ tests/KGSLVulkanExportProbe.cpp               | 153 +++++++
+ tests/Output.cpp                              |  62 +++
+ 37 files changed, 2524 insertions(+), 220 deletions(-)
+ create mode 100644 include/aquamarine/allocator/DMAHeap.hpp
+ create mode 100644 include/aquamarine/allocator/SHM.hpp
+ create mode 100644 include/aquamarine/allocator/Vulkan.hpp
+ create mode 100644 src/allocator/DMAHeap.cpp
+ create mode 100644 src/allocator/SHM.cpp
+ create mode 100644 src/allocator/Vulkan.cpp
+ create mode 100644 src/include/OutputTiming.hpp
+ create mode 100644 src/output/OutputTiming.cpp
+ create mode 100644 tests/KGSLDMAHeapRenderProbe.cpp
+ create mode 100644 tests/KGSLGBMProbe.cpp
+ create mode 100644 tests/KGSLGLExportProbe.cpp
+ create mode 100644 tests/KGSLGLExportWaylandProbe.cpp
+ create mode 100644 tests/KGSLGLFormatExportProbe.cpp
+ create mode 100644 tests/KGSLVulkanEGLRenderProbe.cpp
+ create mode 100644 tests/KGSLVulkanExportProbe.cpp
+ create mode 100644 tests/Output.cpp
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index b1a7843..f827756 100644
 --- a/CMakeLists.txt
@@ -100,6 +161,195 @@ index 2dc1ee5..b913f4d 100644
      };
  
      class IAllocator {
+diff --git a/include/aquamarine/allocator/DMAHeap.hpp b/include/aquamarine/allocator/DMAHeap.hpp
+new file mode 100644
+index 0000000..dda9133
+--- /dev/null
++++ b/include/aquamarine/allocator/DMAHeap.hpp
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include "Allocator.hpp"
++
++namespace Aquamarine {
++    class CDMAHeapAllocator;
++    class CBackend;
++    class CSwapchain;
++
++    // A linear DMA-BUF allocated from Android's system DMA heap. This is the
++    // Android equivalent of the buffer object a DRM/GBM allocator would own.
++    class CDMAHeapBuffer : public IBuffer {
++      public:
++        virtual ~CDMAHeapBuffer();
++
++        virtual eBufferCapability caps();
++        virtual eBufferType       type();
++        virtual void              update(const Hyprutils::Math::CRegion& damage);
++        virtual bool              isSynchronous();
++        virtual bool              good();
++        virtual SDMABUFAttrs      dmabuf();
++
++      private:
++        CDMAHeapBuffer(const SAllocatorBufferParams& params, Hyprutils::Memory::CWeakPointer<CDMAHeapAllocator> allocator_);
++
++        Hyprutils::Memory::CWeakPointer<CDMAHeapAllocator> allocator;
++        SDMABUFAttrs                                      attrs{.success = false};
++
++        friend class CDMAHeapAllocator;
++    };
++
++    class CDMAHeapAllocator : public IAllocator {
++      public:
++        ~CDMAHeapAllocator();
++        static Hyprutils::Memory::CSharedPointer<CDMAHeapAllocator> create(Hyprutils::Memory::CWeakPointer<CBackend> backend_,
++                                                                            const std::string& heapPath = "/dev/dma_heap/system");
++
++        virtual Hyprutils::Memory::CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams& params,
++                                                                   Hyprutils::Memory::CSharedPointer<CSwapchain> swapchain_);
++        virtual Hyprutils::Memory::CSharedPointer<CBackend> getBackend();
++        virtual int                                         drmFD();
++        virtual eAllocatorType                              type();
++
++        Hyprutils::Memory::CWeakPointer<CDMAHeapAllocator> self;
++
++      private:
++        CDMAHeapAllocator(int heapFD_, Hyprutils::Memory::CWeakPointer<CBackend> backend_, std::string heapPath_);
++
++        int                                       heapFD = -1;
++        std::string                               heapPath;
++        Hyprutils::Memory::CWeakPointer<CBackend> backend;
++
++        friend class CDMAHeapBuffer;
++    };
++}
+diff --git a/include/aquamarine/allocator/SHM.hpp b/include/aquamarine/allocator/SHM.hpp
+new file mode 100644
+index 0000000..002c5e7
+--- /dev/null
++++ b/include/aquamarine/allocator/SHM.hpp
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include "Allocator.hpp"
++
++namespace Aquamarine {
++    class CSHMAllocator;
++    class CBackend;
++    class CSwapchain;
++
++    class CSHMBuffer : public IBuffer {
++      public:
++        virtual ~CSHMBuffer();
++
++        virtual eBufferCapability                      caps();
++        virtual eBufferType                            type();
++        virtual void                                   update(const Hyprutils::Math::CRegion& damage);
++        virtual bool                                   isSynchronous();
++        virtual bool                                   good();
++        virtual SSHMAttrs                              shm();
++        virtual std::tuple<uint8_t*, uint32_t, size_t> beginDataPtr(uint32_t flags);
++        virtual void                                   endDataPtr();
++
++      private:
++        CSHMBuffer(const SAllocatorBufferParams& params, Hyprutils::Memory::CWeakPointer<CSHMAllocator> allocator_);
++
++        Hyprutils::Memory::CWeakPointer<CSHMAllocator> allocator;
++        SSHMAttrs                                      attrs{.success = false};
++        uint8_t*                                       data      = nullptr;
++        size_t                                         bufferLen = 0;
++
++        friend class CSHMAllocator;
++    };
++
++    class CSHMAllocator : public IAllocator {
++      public:
++        ~CSHMAllocator();
++        static Hyprutils::Memory::CSharedPointer<CSHMAllocator> create(Hyprutils::Memory::CWeakPointer<CBackend> backend_);
++
++        virtual Hyprutils::Memory::CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams& params,
++                                                                   Hyprutils::Memory::CSharedPointer<CSwapchain> swapchain_);
++        virtual Hyprutils::Memory::CSharedPointer<CBackend> getBackend();
++        virtual int                                         drmFD();
++        virtual eAllocatorType                              type();
++
++        Hyprutils::Memory::CWeakPointer<CSHMAllocator> self;
++
++      private:
++        CSHMAllocator(Hyprutils::Memory::CWeakPointer<CBackend> backend_);
++        Hyprutils::Memory::CWeakPointer<CBackend> backend;
++
++        friend class CSHMBuffer;
++    };
++}
+diff --git a/include/aquamarine/allocator/Vulkan.hpp b/include/aquamarine/allocator/Vulkan.hpp
+new file mode 100644
+index 0000000..18c447a
+--- /dev/null
++++ b/include/aquamarine/allocator/Vulkan.hpp
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include "Allocator.hpp"
++
++#include <vulkan/vulkan.h>
++
++namespace Aquamarine {
++    class CVulkanAllocator;
++    class CBackend;
++    class CSwapchain;
++
++    class CVulkanBuffer : public IBuffer {
++      public:
++        virtual ~CVulkanBuffer();
++
++        virtual eBufferCapability caps();
++        virtual eBufferType       type();
++        virtual void              update(const Hyprutils::Math::CRegion& damage);
++        virtual bool              isSynchronous();
++        virtual bool              good();
++        virtual SDMABUFAttrs      dmabuf();
++
++      private:
++        CVulkanBuffer(const SAllocatorBufferParams& params, Hyprutils::Memory::CWeakPointer<CVulkanAllocator> allocator_);
++
++        Hyprutils::Memory::CWeakPointer<CVulkanAllocator> allocator;
++        VkImage                                          image  = VK_NULL_HANDLE;
++        VkDeviceMemory                                   memory = VK_NULL_HANDLE;
++        SDMABUFAttrs                                     attrs{.success = false};
++
++        friend class CVulkanAllocator;
++    };
++
++    // Turnip knows the memory/layout constraints for an Adreno color image.
++    // Allocate through Vulkan, then export the image's dedicated memory as a
++    // linear DMA-BUF which both Hyprland EGL and the parent Weston can import.
++    class CVulkanAllocator : public IAllocator {
++      public:
++        ~CVulkanAllocator();
++        static Hyprutils::Memory::CSharedPointer<CVulkanAllocator> create(Hyprutils::Memory::CWeakPointer<CBackend> backend_);
++
++        virtual Hyprutils::Memory::CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams& params,
++                                                                   Hyprutils::Memory::CSharedPointer<CSwapchain> swapchain_);
++        virtual Hyprutils::Memory::CSharedPointer<CBackend> getBackend();
++        virtual int                                         drmFD();
++        virtual eAllocatorType                              type();
++
++        Hyprutils::Memory::CWeakPointer<CVulkanAllocator> self;
++
++      private:
++        CVulkanAllocator(Hyprutils::Memory::CWeakPointer<CBackend> backend_);
++        bool init();
++
++        Hyprutils::Memory::CWeakPointer<CBackend> backend;
++        VkInstance                               instance = VK_NULL_HANDLE;
++        VkPhysicalDevice                         physical = VK_NULL_HANDLE;
++        VkDevice                                 device   = VK_NULL_HANDLE;
++        uint32_t                                 queueFamily = UINT32_MAX;
++        PFN_vkGetMemoryFdKHR                     getMemoryFd = nullptr;
++
++        friend class CVulkanBuffer;
++    };
++}
 diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
 index b39f739..7bd3676 100644
 --- a/include/aquamarine/backend/DRM.hpp
@@ -449,6 +699,277 @@ index 6b8b7ff..213b42d 100644
        version =
          version
          + "+date="
+diff --git a/src/allocator/DMAHeap.cpp b/src/allocator/DMAHeap.cpp
+new file mode 100644
+index 0000000..8fa6895
+--- /dev/null
++++ b/src/allocator/DMAHeap.cpp
+@@ -0,0 +1,134 @@
++#include <aquamarine/allocator/DMAHeap.hpp>
++#include <aquamarine/backend/Backend.hpp>
++
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstring>
++#include <format>
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++#define SP CSharedPointer
++
++Aquamarine::CDMAHeapBuffer::CDMAHeapBuffer(const SAllocatorBufferParams& params, CWeakPointer<CDMAHeapAllocator> allocator_) : allocator(allocator_) {
++    if (!allocator || params.size.x <= 0 || params.size.y <= 0)
++        return;
++
++    const uint32_t format = params.format == DRM_FORMAT_INVALID ? DRM_FORMAT_XRGB8888 : params.format;
++    if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("DMAHeap: unsupported format 0x{:x}", format));
++        return;
++    }
++
++    const uint64_t width  = static_cast<uint64_t>(params.size.x);
++    const uint64_t height = static_cast<uint64_t>(params.size.y);
++    // Qualcomm importers accept linear RGB with a naturally aligned row. A
++    // 64-byte row alignment also avoids partial cache lines on wide displays.
++    const uint64_t stride = (width * 4U + 63U) & ~63U;
++    const uint64_t bytes  = stride * height;
++    const long     page   = sysconf(_SC_PAGESIZE);
++    const uint64_t align  = page > 0 ? static_cast<uint64_t>(page) : 4096U;
++    const uint64_t length = (bytes + align - 1U) & ~(align - 1U);
++
++    if (stride > UINT32_MAX || length < bytes) {
++        allocator->backend->log(AQ_LOG_ERROR, "DMAHeap: buffer dimensions overflow");
++        return;
++    }
++
++    dma_heap_allocation_data allocation{
++        .len        = length,
++        .fd         = 0,
++        .fd_flags   = O_RDWR | O_CLOEXEC,
++        .heap_flags = 0,
++    };
++
++    if (ioctl(allocator->heapFD, DMA_HEAP_IOCTL_ALLOC, &allocation) < 0) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("DMAHeap: allocation of {} bytes failed: {}", length, strerror(errno)));
++        return;
++    }
++
++    attrs.success    = true;
++    attrs.size       = params.size;
++    attrs.format     = format;
++    attrs.modifier   = DRM_FORMAT_MOD_LINEAR;
++    attrs.planes     = 1;
++    attrs.fds[0]     = static_cast<int>(allocation.fd);
++    attrs.offsets[0] = 0;
++    attrs.strides[0] = static_cast<uint32_t>(stride);
++    size             = params.size;
++    opaque           = format == DRM_FORMAT_XRGB8888;
++
++    allocator->backend->log(AQ_LOG_DEBUG,
++                            std::format("DMAHeap: allocated {}x{} linear buffer, stride {}, fd {}", width, height, stride, attrs.fds[0]));
++}
++
++Aquamarine::CDMAHeapBuffer::~CDMAHeapBuffer() {
++    events.destroy.emit();
++    if (attrs.fds[0] >= 0)
++        close(attrs.fds[0]);
++}
++
++eBufferCapability Aquamarine::CDMAHeapBuffer::caps() {
++    return BUFFER_CAPABILITY_NONE;
++}
++
++eBufferType Aquamarine::CDMAHeapBuffer::type() {
++    return BUFFER_TYPE_DMABUF;
++}
++
++void Aquamarine::CDMAHeapBuffer::update(const Hyprutils::Math::CRegion& damage) {}
++
++bool Aquamarine::CDMAHeapBuffer::isSynchronous() {
++    return false;
++}
++
++bool Aquamarine::CDMAHeapBuffer::good() {
++    return attrs.success && attrs.fds[0] >= 0;
++}
++
++SDMABUFAttrs Aquamarine::CDMAHeapBuffer::dmabuf() {
++    return attrs;
++}
++
++Aquamarine::CDMAHeapAllocator::CDMAHeapAllocator(int heapFD_, CWeakPointer<CBackend> backend_, std::string heapPath_) :
++    heapFD(heapFD_), heapPath(std::move(heapPath_)), backend(backend_) {}
++
++Aquamarine::CDMAHeapAllocator::~CDMAHeapAllocator() {
++    if (heapFD >= 0)
++        close(heapFD);
++}
++
++SP<CDMAHeapAllocator> Aquamarine::CDMAHeapAllocator::create(CWeakPointer<CBackend> backend_, const std::string& heapPath) {
++    const int fd = open(heapPath.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        backend_->log(AQ_LOG_ERROR, std::format("DMAHeap: cannot open {}: {}", heapPath, strerror(errno)));
++        return nullptr;
++    }
++
++    auto allocator  = SP<CDMAHeapAllocator>(new CDMAHeapAllocator(fd, backend_, heapPath));
++    allocator->self = allocator;
++    backend_->log(AQ_LOG_DEBUG, std::format("DMAHeap: using Android system heap {}", heapPath));
++    return allocator;
++}
++
++SP<IBuffer> Aquamarine::CDMAHeapAllocator::acquire(const SAllocatorBufferParams& params, SP<CSwapchain> swapchain_) {
++    auto buffer = SP<IBuffer>(new CDMAHeapBuffer(params, self));
++    return buffer->good() ? buffer : nullptr;
++}
++
++SP<CBackend> Aquamarine::CDMAHeapAllocator::getBackend() {
++    return backend.lock();
++}
++
++int Aquamarine::CDMAHeapAllocator::drmFD() {
++    return -1;
++}
++
++eAllocatorType Aquamarine::CDMAHeapAllocator::type() {
++    return AQ_ALLOCATOR_TYPE_DMA_HEAP;
++}
+diff --git a/src/allocator/SHM.cpp b/src/allocator/SHM.cpp
+new file mode 100644
+index 0000000..59e4ae0
+--- /dev/null
++++ b/src/allocator/SHM.cpp
+@@ -0,0 +1,125 @@
++#include <aquamarine/allocator/SHM.hpp>
++#include <aquamarine/backend/Backend.hpp>
++
++#include <drm_fourcc.h>
++#include <linux/memfd.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstring>
++#include <format>
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++#define SP CSharedPointer
++
++Aquamarine::CSHMBuffer::CSHMBuffer(const SAllocatorBufferParams& params, CWeakPointer<CSHMAllocator> allocator_) : allocator(allocator_) {
++    if (params.size.x <= 0 || params.size.y <= 0)
++        return;
++
++    const uint32_t format = params.format == DRM_FORMAT_INVALID ? DRM_FORMAT_XRGB8888 : params.format;
++    if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("SHM: unsupported format {}", format));
++        return;
++    }
++
++    const int width  = static_cast<int>(params.size.x);
++    const int height = static_cast<int>(params.size.y);
++    const int stride = width * 4;
++    bufferLen        = static_cast<size_t>(stride) * static_cast<size_t>(height);
++
++    const int fd = static_cast<int>(syscall(SYS_memfd_create, "aquamarine-shm", MFD_CLOEXEC));
++    if (fd < 0) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("SHM: memfd_create failed: {}", strerror(errno)));
++        return;
++    }
++
++    if (ftruncate(fd, static_cast<off_t>(bufferLen)) < 0) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("SHM: ftruncate failed: {}", strerror(errno)));
++        close(fd);
++        return;
++    }
++
++    data = static_cast<uint8_t*>(mmap(nullptr, bufferLen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++    if (data == MAP_FAILED) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("SHM: mmap failed: {}", strerror(errno)));
++        data = nullptr;
++        close(fd);
++        return;
++    }
++
++    memset(data, 0, bufferLen);
++
++    size          = params.size;
++    attrs.success = true;
++    attrs.fd      = fd;
++    attrs.format  = format;
++    attrs.size    = params.size;
++    attrs.stride  = stride;
++    attrs.offset  = 0;
++}
++
++Aquamarine::CSHMBuffer::~CSHMBuffer() {
++    events.destroy.emit();
++    if (data)
++        munmap(data, bufferLen);
++    if (attrs.fd >= 0)
++        close(attrs.fd);
++}
++
++eBufferCapability Aquamarine::CSHMBuffer::caps() {
++    return BUFFER_CAPABILITY_DATAPTR;
++}
++
++eBufferType Aquamarine::CSHMBuffer::type() {
++    return BUFFER_TYPE_SHM;
++}
++
++void Aquamarine::CSHMBuffer::update(const Hyprutils::Math::CRegion& damage) {}
++
++bool Aquamarine::CSHMBuffer::isSynchronous() {
++    return true;
++}
++
++bool Aquamarine::CSHMBuffer::good() {
++    return attrs.success && data;
++}
++
++SSHMAttrs Aquamarine::CSHMBuffer::shm() {
++    return attrs;
++}
++
++std::tuple<uint8_t*, uint32_t, size_t> Aquamarine::CSHMBuffer::beginDataPtr(uint32_t flags) {
++    return {data, attrs.format, bufferLen};
++}
++
++void Aquamarine::CSHMBuffer::endDataPtr() {}
++
++Aquamarine::CSHMAllocator::CSHMAllocator(CWeakPointer<CBackend> backend_) : backend(backend_) {}
++Aquamarine::CSHMAllocator::~CSHMAllocator() = default;
++
++SP<CSHMAllocator> Aquamarine::CSHMAllocator::create(CWeakPointer<CBackend> backend_) {
++    auto allocator  = SP<CSHMAllocator>(new CSHMAllocator(backend_));
++    allocator->self = allocator;
++    backend_->log(AQ_LOG_DEBUG, "SHM: created a memory allocator for the nested Wayland backend");
++    return allocator;
++}
++
++SP<IBuffer> Aquamarine::CSHMAllocator::acquire(const SAllocatorBufferParams& params, SP<CSwapchain> swapchain_) {
++    auto buffer = SP<IBuffer>(new CSHMBuffer(params, self));
++    return buffer->good() ? buffer : nullptr;
++}
++
++SP<CBackend> Aquamarine::CSHMAllocator::getBackend() {
++    return backend.lock();
++}
++
++int Aquamarine::CSHMAllocator::drmFD() {
++    return -1;
++}
++
++eAllocatorType Aquamarine::CSHMAllocator::type() {
++    return AQ_ALLOCATOR_TYPE_SHM;
++}
 diff --git a/src/allocator/Swapchain.cpp b/src/allocator/Swapchain.cpp
 index 2b1bd5d..aeefb28 100644
 --- a/src/allocator/Swapchain.cpp
@@ -534,6 +1055,296 @@ index 2b1bd5d..aeefb28 100644
              if (!buf) {
                  allocator->getBackend()->log(AQ_LOG_ERROR, "Swapchain: Failed acquiring a buffer");
                  return false;
+diff --git a/src/allocator/Vulkan.cpp b/src/allocator/Vulkan.cpp
+new file mode 100644
+index 0000000..c8e5190
+--- /dev/null
++++ b/src/allocator/Vulkan.cpp
+@@ -0,0 +1,284 @@
++#include <aquamarine/allocator/Vulkan.hpp>
++#include <aquamarine/backend/Backend.hpp>
++
++#include <drm_fourcc.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <format>
++#include <vector>
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++#define SP CSharedPointer
++
++static constexpr VkImageUsageFlags IMAGE_USAGE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++
++Aquamarine::CVulkanBuffer::CVulkanBuffer(const SAllocatorBufferParams& params, CWeakPointer<CVulkanAllocator> allocator_) : allocator(allocator_) {
++    if (!allocator || params.size.x <= 0 || params.size.y <= 0)
++        return;
++
++    const uint32_t format = params.format == DRM_FORMAT_INVALID ? DRM_FORMAT_XRGB8888 : params.format;
++    if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("Vulkan allocator: unsupported DRM format 0x{:x}", format));
++        return;
++    }
++
++    VkExternalMemoryImageCreateInfo externalImage{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++    externalImage.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++
++    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    imageInfo.pNext         = &externalImage;
++    imageInfo.imageType     = VK_IMAGE_TYPE_2D;
++    imageInfo.format        = VK_FORMAT_B8G8R8A8_UNORM;
++    imageInfo.extent        = {static_cast<uint32_t>(params.size.x), static_cast<uint32_t>(params.size.y), 1};
++    imageInfo.mipLevels     = 1;
++    imageInfo.arrayLayers   = 1;
++    imageInfo.samples       = VK_SAMPLE_COUNT_1_BIT;
++    imageInfo.tiling        = VK_IMAGE_TILING_LINEAR;
++    imageInfo.usage         = IMAGE_USAGE;
++    imageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
++    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++
++    VkResult result = vkCreateImage(allocator->device, &imageInfo, nullptr, &image);
++    if (result != VK_SUCCESS) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("Vulkan allocator: vkCreateImage failed: {}", static_cast<int>(result)));
++        return;
++    }
++
++    VkMemoryRequirements requirements{};
++    vkGetImageMemoryRequirements(allocator->device, image, &requirements);
++    VkPhysicalDeviceMemoryProperties memoryProperties{};
++    vkGetPhysicalDeviceMemoryProperties(allocator->physical, &memoryProperties);
++
++    uint32_t memoryType = UINT32_MAX;
++    for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
++        if (!(requirements.memoryTypeBits & (1U << i)))
++            continue;
++        if (memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
++            memoryType = i;
++            break;
++        }
++    }
++    if (memoryType == UINT32_MAX) {
++        for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
++            if (requirements.memoryTypeBits & (1U << i)) {
++                memoryType = i;
++                break;
++            }
++        }
++    }
++    if (memoryType == UINT32_MAX) {
++        allocator->backend->log(AQ_LOG_ERROR, "Vulkan allocator: no compatible memory type");
++        return;
++    }
++
++    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++    dedicated.image = image;
++    VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
++    exportInfo.pNext       = &dedicated;
++    exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    allocation.pNext           = &exportInfo;
++    allocation.allocationSize  = requirements.size;
++    allocation.memoryTypeIndex = memoryType;
++
++    result = vkAllocateMemory(allocator->device, &allocation, nullptr, &memory);
++    if (result != VK_SUCCESS) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("Vulkan allocator: vkAllocateMemory failed: {}", static_cast<int>(result)));
++        return;
++    }
++    result = vkBindImageMemory(allocator->device, image, memory, 0);
++    if (result != VK_SUCCESS) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("Vulkan allocator: vkBindImageMemory failed: {}", static_cast<int>(result)));
++        return;
++    }
++
++    VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++    VkSubresourceLayout layout{};
++    vkGetImageSubresourceLayout(allocator->device, image, &subresource, &layout);
++    if (layout.offset > UINT32_MAX || layout.rowPitch > UINT32_MAX) {
++        allocator->backend->log(AQ_LOG_ERROR, "Vulkan allocator: exported plane layout exceeds DMA-BUF protocol limits");
++        return;
++    }
++
++    VkMemoryGetFdInfoKHR fdInfo{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
++    fdInfo.memory     = memory;
++    fdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    int dmaFD         = -1;
++    result            = allocator->getMemoryFd(allocator->device, &fdInfo, &dmaFD);
++    if (result != VK_SUCCESS || dmaFD < 0) {
++        allocator->backend->log(AQ_LOG_ERROR, std::format("Vulkan allocator: vkGetMemoryFdKHR failed: {}", static_cast<int>(result)));
++        return;
++    }
++
++    attrs.success    = true;
++    attrs.size       = params.size;
++    attrs.format     = format;
++    attrs.modifier   = DRM_FORMAT_MOD_LINEAR;
++    attrs.planes     = 1;
++    attrs.fds[0]     = dmaFD;
++    attrs.offsets[0] = static_cast<uint32_t>(layout.offset);
++    attrs.strides[0] = static_cast<uint32_t>(layout.rowPitch);
++    size             = params.size;
++    opaque           = format == DRM_FORMAT_XRGB8888;
++
++    allocator->backend->log(AQ_LOG_DEBUG,
++                            std::format("Vulkan allocator: exported {}x{} linear image, stride {}, fd {}", params.size.x, params.size.y, attrs.strides[0], dmaFD));
++}
++
++Aquamarine::CVulkanBuffer::~CVulkanBuffer() {
++    events.destroy.emit();
++    if (attrs.fds[0] >= 0)
++        close(attrs.fds[0]);
++    if (allocator) {
++        if (image)
++            vkDestroyImage(allocator->device, image, nullptr);
++        if (memory)
++            vkFreeMemory(allocator->device, memory, nullptr);
++    }
++}
++
++eBufferCapability Aquamarine::CVulkanBuffer::caps() {
++    return BUFFER_CAPABILITY_NONE;
++}
++
++eBufferType Aquamarine::CVulkanBuffer::type() {
++    return BUFFER_TYPE_DMABUF;
++}
++
++void Aquamarine::CVulkanBuffer::update(const Hyprutils::Math::CRegion& damage) {}
++
++bool Aquamarine::CVulkanBuffer::isSynchronous() {
++    return false;
++}
++
++bool Aquamarine::CVulkanBuffer::good() {
++    return attrs.success && attrs.fds[0] >= 0 && image && memory;
++}
++
++SDMABUFAttrs Aquamarine::CVulkanBuffer::dmabuf() {
++    return attrs;
++}
++
++Aquamarine::CVulkanAllocator::CVulkanAllocator(CWeakPointer<CBackend> backend_) : backend(backend_) {}
++
++bool Aquamarine::CVulkanAllocator::init() {
++    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.pApplicationName = "Aquamarine Android DMA-BUF allocator";
++    app.apiVersion       = VK_API_VERSION_1_1;
++    VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    instanceInfo.pApplicationInfo = &app;
++    VkResult result = vkCreateInstance(&instanceInfo, nullptr, &instance);
++    if (result != VK_SUCCESS) {
++        backend->log(AQ_LOG_ERROR, std::format("Vulkan allocator: vkCreateInstance failed: {}", static_cast<int>(result)));
++        return false;
++    }
++
++    uint32_t physicalCount = 0;
++    result = vkEnumeratePhysicalDevices(instance, &physicalCount, nullptr);
++    if (result != VK_SUCCESS || !physicalCount) {
++        backend->log(AQ_LOG_ERROR, "Vulkan allocator: no physical device");
++        return false;
++    }
++    std::vector<VkPhysicalDevice> physicals(physicalCount);
++    result   = vkEnumeratePhysicalDevices(instance, &physicalCount, physicals.data());
++    physical = result == VK_SUCCESS ? physicals[0] : VK_NULL_HANDLE;
++    if (!physical)
++        return false;
++
++    uint32_t familyCount = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
++    std::vector<VkQueueFamilyProperties> families(familyCount);
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
++    for (uint32_t i = 0; i < familyCount; ++i) {
++        if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
++            queueFamily = i;
++            break;
++        }
++    }
++    if (queueFamily == UINT32_MAX) {
++        backend->log(AQ_LOG_ERROR, "Vulkan allocator: no graphics queue family");
++        return false;
++    }
++
++    VkPhysicalDeviceExternalImageFormatInfo externalFormat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
++    externalFormat.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkPhysicalDeviceImageFormatInfo2 formatInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
++    formatInfo.pNext  = &externalFormat;
++    formatInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
++    formatInfo.type   = VK_IMAGE_TYPE_2D;
++    formatInfo.tiling = VK_IMAGE_TILING_LINEAR;
++    formatInfo.usage  = IMAGE_USAGE;
++    VkExternalImageFormatProperties externalProperties{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
++    VkImageFormatProperties2 properties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
++    properties.pNext = &externalProperties;
++    result = vkGetPhysicalDeviceImageFormatProperties2(physical, &formatInfo, &properties);
++    if (result != VK_SUCCESS || !(externalProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
++        backend->log(AQ_LOG_ERROR, "Vulkan allocator: Turnip cannot export a linear BGRA color image");
++        return false;
++    }
++
++    float priority = 1.F;
++    VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    queueInfo.queueFamilyIndex = queueFamily;
++    queueInfo.queueCount       = 1;
++    queueInfo.pQueuePriorities = &priority;
++    const char* extensions[]   = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
++    VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++    deviceInfo.queueCreateInfoCount    = 1;
++    deviceInfo.pQueueCreateInfos       = &queueInfo;
++    deviceInfo.enabledExtensionCount   = 1;
++    deviceInfo.ppEnabledExtensionNames = extensions;
++    result = vkCreateDevice(physical, &deviceInfo, nullptr, &device);
++    if (result != VK_SUCCESS) {
++        backend->log(AQ_LOG_ERROR, std::format("Vulkan allocator: vkCreateDevice failed: {}", static_cast<int>(result)));
++        return false;
++    }
++
++    getMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR"));
++    if (!getMemoryFd) {
++        backend->log(AQ_LOG_ERROR, "Vulkan allocator: vkGetMemoryFdKHR is unavailable");
++        return false;
++    }
++
++    VkPhysicalDeviceProperties deviceProperties{};
++    vkGetPhysicalDeviceProperties(physical, &deviceProperties);
++    backend->log(AQ_LOG_DEBUG, std::format("Vulkan allocator: using {}", deviceProperties.deviceName));
++    return true;
++}
++
++Aquamarine::CVulkanAllocator::~CVulkanAllocator() {
++    if (device) {
++        vkDeviceWaitIdle(device);
++        vkDestroyDevice(device, nullptr);
++    }
++    if (instance)
++        vkDestroyInstance(instance, nullptr);
++}
++
++SP<CVulkanAllocator> Aquamarine::CVulkanAllocator::create(CWeakPointer<CBackend> backend_) {
++    auto allocator = SP<CVulkanAllocator>(new CVulkanAllocator(backend_));
++    if (!allocator->init())
++        return nullptr;
++    allocator->self = allocator;
++    return allocator;
++}
++
++SP<IBuffer> Aquamarine::CVulkanAllocator::acquire(const SAllocatorBufferParams& params, SP<CSwapchain> swapchain_) {
++    auto buffer = SP<IBuffer>(new CVulkanBuffer(params, self));
++    return buffer->good() ? buffer : nullptr;
++}
++
++SP<CBackend> Aquamarine::CVulkanAllocator::getBackend() {
++    return backend.lock();
++}
++
++int Aquamarine::CVulkanAllocator::drmFD() {
++    return -1;
++}
++
++eAllocatorType Aquamarine::CVulkanAllocator::type() {
++    return AQ_ALLOCATOR_TYPE_VULKAN;
++}
 diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
 index dbd7147..5296848 100644
 --- a/src/backend/Backend.cpp
@@ -628,7 +1439,7 @@ index b71278e..0de0326 100644
 +    m_s.rescheduleNeeded.emit();
  }
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 893ce26..923f658 100644
+index 893ce26..049c2fe 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -4,9 +4,12 @@
@@ -894,7 +1705,7 @@ index 893ce26..923f658 100644
      });
  
      waylandState.xdgToplevel = makeShared<CCXdgToplevel>(waylandState.xdgSurface->sendGetToplevel());
-@@ -543,12 +643,19 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -543,12 +643,10 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
              w = 1280;
              h = 720;
          }
@@ -904,23 +1715,14 @@ index 893ce26..923f658 100644
 -        // idle races the first commit and can leave the output blank until the next event.
 -        needsFrame = true;
 -        sched.frameReady.emit();
-+        const auto oldSize = modes.front()->pixelSize;
 +        modes.front()->pixelSize = {w, h};
 +        // The matching xdg_surface.configure carries the serial that must be
 +        // acknowledged before the compositor is allowed to submit a buffer.
 +        waylandState.pendingConfigureSize = {w, h};
-+
-+        // The parent compositor resizes this window when the phone rotates.
-+        // A size-only configure does not tell Hyprland about the new mode, so
-+        // ask it to reapply the monitor rule (deferred until listeners exist).
-+        if (oldSize != Vector2D{w, h}) {
-+            const auto newSize = Vector2D{w, h};
-+            backend->idleCallbacks.emplace_back([this, newSize]() { events.state.emit(SStateEvent{.size = newSize}); });
-+        }
      });
  
      waylandState.xdgToplevel->setClose([this](CCXdgToplevel* r) { destroy(); });
-@@ -562,6 +669,11 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -562,6 +660,11 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
      waylandState.surface->sendSetInputRegion(inputRegion.get());
      waylandState.surface->sendAttach(nullptr, 0, 0);
      waylandState.surface->sendCommit();
@@ -932,7 +1734,7 @@ index 893ce26..923f658 100644
  
      inputRegion->sendDestroy();
  
-@@ -596,6 +708,9 @@ bool Aquamarine::CWaylandOutput::pendingIdleFrame() {
+@@ -596,6 +699,9 @@ bool Aquamarine::CWaylandOutput::pendingIdleFrame() {
  }
  
  bool Aquamarine::CWaylandOutput::destroy() {
@@ -942,7 +1744,7 @@ index 893ce26..923f658 100644
      events.destroy.emit();
      waylandState.surface->sendAttach(nullptr, 0, 0);
      waylandState.surface->sendCommit();
-@@ -610,6 +725,11 @@ bool Aquamarine::CWaylandOutput::test() {
+@@ -610,6 +716,11 @@ bool Aquamarine::CWaylandOutput::test() {
  }
  
  bool Aquamarine::CWaylandOutput::commit() {
@@ -954,39 +1756,7 @@ index 893ce26..923f658 100644
      Vector2D pixelSize = {};
  
      if (state->internalState.customMode)
-@@ -641,9 +761,29 @@ bool Aquamarine::CWaylandOutput::commit() {
-     if (!state->internalState.buffer) {
-         // if the consumer explicitly committed a null buffer, that's a violation.
-         if (state->internalState.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) {
--            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no buffer", name));
--            return false;
-+            // Omalauncher's host compositor can deliver an initial configure
-+            // before Hyprland's renderer has acquired a swapchain buffer. A
-+            // bufferless commit never produces wl_callback.done, which leaves
-+            // the frame loop deadlocked. Attach one swapchain buffer so the
-+            // host presents a frame and the renderer can take over.
-+            if (auto initial = swapchain->next(nullptr)) {
-+                if (auto wlBuffer = wlBufferFromBuffer(initial)) {
-+                    wlBuffer->pendingRelease = true;
-+                    initial->lock();
-+                    initial->lockedByBackend = true;
-+                    waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
-+                    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
-+                }
-+            }
-+        }
-+
-+        if (!sched.frameInFlight()) {
-+            waylandState.frameCallback = makeShared<CCWlCallback>(waylandState.surface->sendFrame());
-+            waylandState.frameCallback->setDone([this](CCWlCallback* r, uint32_t ms) { onFrameDone(); });
-+            sched.onFrameSubmitted();
-         }
-+        waylandState.surface->sendCommit();
-+        wl_display_flush(backend->waylandState.display);
- 
-         events.commit.emit();
-         state->onCommit();
-@@ -657,10 +797,22 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -657,10 +768,22 @@ bool Aquamarine::CWaylandOutput::commit() {
          return false;
      }
  
@@ -1011,7 +1781,7 @@ index 893ce26..923f658 100644
  
      waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
      waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
-@@ -681,6 +833,7 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -681,6 +804,7 @@ bool Aquamarine::CWaylandOutput::commit() {
      }
  
      waylandState.surface->sendCommit();
@@ -1019,7 +1789,7 @@ index 893ce26..923f658 100644
  
      // Flush immediately: commit() runs from the consumer's render path, outside
      // dispatchEvents() (which flushes only at its top). Without this the buffer commit and
-@@ -702,10 +855,19 @@ SP<IBackendImplementation> Aquamarine::CWaylandOutput::getBackend() {
+@@ -702,10 +826,19 @@ SP<IBackendImplementation> Aquamarine::CWaylandOutput::getBackend() {
  SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> buffer) {
      std::erase_if(backendState.buffers, [this](const auto& el) { return el.first.expired() || !swapchain->contains(el.first.lock()); });
  
@@ -1040,7 +1810,7 @@ index 893ce26..923f658 100644
          return v;
      }
  
-@@ -840,6 +1002,12 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
+@@ -840,6 +973,12 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
                                  std::format("CWaylandOutput::scheduleFrame: reason {}, needsFrame {}, canSchedule {}", (uint32_t)reason, needsFrame, sched.canSchedule())));
      needsFrame = true;
  
@@ -1053,7 +1823,7 @@ index 893ce26..923f658 100644
      if (!sched.canSchedule())
          return;
  
-@@ -848,6 +1016,60 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
+@@ -848,6 +987,60 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
  }
  
  Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : buffer(buffer_), backend(backend_) {
@@ -1114,7 +1884,7 @@ index 893ce26..923f658 100644
      auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
  
      if (!params) {
-@@ -863,12 +1085,22 @@ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memor
+@@ -863,12 +1056,22 @@ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memor
  
      waylandState.buffer = makeShared<CCWlBuffer>(params->sendCreateImmed(attrs.size.x, attrs.size.y, attrs.format, (zwpLinuxBufferParamsV1Flags)0));
  
@@ -1138,7 +1908,7 @@ index 893ce26..923f658 100644
      if (waylandState.buffer && waylandState.buffer->resource())
          waylandState.buffer->sendDestroy();
  }
-@@ -876,3 +1108,7 @@ Aquamarine::CWaylandBuffer::~CWaylandBuffer() {
+@@ -876,3 +1079,7 @@ Aquamarine::CWaylandBuffer::~CWaylandBuffer() {
  bool Aquamarine::CWaylandBuffer::good() {
      return waylandState.buffer && waylandState.buffer->resource();
  }
@@ -2157,6 +2927,22 @@ index 8197742..6d62a90 100644
 +bool Aquamarine::IBuffer::presentationDMABUFActive() const {
 +    return presentationDMABUFIsActive;
 +}
+diff --git a/src/include/OutputTiming.hpp b/src/include/OutputTiming.hpp
+new file mode 100644
+index 0000000..96a62b5
+--- /dev/null
++++ b/src/include/OutputTiming.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++
++#include <chrono>
++#include <optional>
++
++namespace Aquamarine::OutputTiming {
++    std::optional<std::chrono::nanoseconds> predictNextVBlank(std::chrono::nanoseconds lastVblank, std::chrono::nanoseconds now, std::chrono::nanoseconds refreshPeriod);
++    std::optional<std::chrono::steady_clock::time_point> toSteadyClock(std::chrono::nanoseconds target, std::chrono::nanoseconds monotonicNow,
++                                                                       std::chrono::steady_clock::time_point steadyBefore, std::chrono::steady_clock::time_point steadyAfter);
++}
 diff --git a/src/output/Output.cpp b/src/output/Output.cpp
 index 9621852..1abd4f3 100644
 --- a/src/output/Output.cpp
@@ -2194,3 +2980,912 @@ index 9621852..1abd4f3 100644
  void Aquamarine::COutputState::addDamage(const Hyprutils::Math::CRegion& region) {
      internalState.damage.add(region);
      internalState.committed |= AQ_OUTPUT_STATE_DAMAGE;
+diff --git a/src/output/OutputTiming.cpp b/src/output/OutputTiming.cpp
+new file mode 100644
+index 0000000..56f0804
+--- /dev/null
++++ b/src/output/OutputTiming.cpp
+@@ -0,0 +1,25 @@
++#include "OutputTiming.hpp"
++
++std::optional<std::chrono::nanoseconds> Aquamarine::OutputTiming::predictNextVBlank(std::chrono::nanoseconds lastVblank, std::chrono::nanoseconds now,
++                                                                                    std::chrono::nanoseconds refreshPeriod) {
++    if (lastVblank.count() < 0 || now.count() < 0 || refreshPeriod.count() <= 0 || lastVblank > now)
++        return std::nullopt;
++
++    if (now - lastVblank >= refreshPeriod || lastVblank > std::chrono::nanoseconds::max() - refreshPeriod)
++        return std::nullopt;
++
++    return lastVblank + refreshPeriod;
++}
++
++std::optional<std::chrono::steady_clock::time_point> Aquamarine::OutputTiming::toSteadyClock(std::chrono::nanoseconds target, std::chrono::nanoseconds monotonicNow,
++                                                                                             std::chrono::steady_clock::time_point steadyBefore,
++                                                                                             std::chrono::steady_clock::time_point steadyAfter) {
++    if (steadyAfter < steadyBefore || target <= monotonicNow)
++        return std::nullopt;
++
++    const auto RESULT = steadyBefore + (steadyAfter - steadyBefore) / 2 + (target - monotonicNow);
++    if (RESULT <= steadyAfter)
++        return std::nullopt;
++
++    return RESULT;
++}
+diff --git a/tests/KGSLDMAHeapRenderProbe.cpp b/tests/KGSLDMAHeapRenderProbe.cpp
+new file mode 100644
+index 0000000..e2a5b9e
+--- /dev/null
++++ b/tests/KGSLDMAHeapRenderProbe.cpp
+@@ -0,0 +1,147 @@
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl3.h>
++#include <GLES2/gl2ext.h>
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++
++static void dumpPixels(const char* label, const unsigned char* pixels, size_t length) {
++    size_t nonzero = 0;
++    unsigned long long sum = 0;
++    for (size_t i = 0; i < length; ++i) {
++        nonzero += pixels[i] != 0;
++        sum += pixels[i];
++    }
++    std::printf("%s nonzero=%zu/%zu sum=%llu first=%02x,%02x,%02x,%02x\n", label, nonzero, length, sum, pixels[0], pixels[1], pixels[2], pixels[3]);
++}
++
++int main(int argc, char** argv) {
++    constexpr int width = 64, height = 64, stride = width * 4;
++    constexpr size_t length = stride * height;
++    const bool withModifier = argc > 1 && std::strcmp(argv[1], "modifier") == 0;
++
++    int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++    if (heap < 0) {
++        std::fprintf(stderr, "open heap: %s\n", std::strerror(errno));
++        return 1;
++    }
++    dma_heap_allocation_data allocation{.len = length, .fd = 0, .fd_flags = O_RDWR | O_CLOEXEC, .heap_flags = 0};
++    if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &allocation) < 0) {
++        std::fprintf(stderr, "allocate: %s\n", std::strerror(errno));
++        return 1;
++    }
++    close(heap);
++    const int fd = static_cast<int>(allocation.fd);
++
++    dma_buf_sync sync{.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW};
++    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    auto* mapped = static_cast<unsigned char*>(mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++    if (mapped == MAP_FAILED) {
++        std::fprintf(stderr, "mmap: %s\n", std::strerror(errno));
++        return 1;
++    }
++    std::memset(mapped, 0, length);
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
++    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    munmap(mapped, length);
++
++    auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
++    auto createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++    auto destroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
++    auto imageToRenderbuffer = reinterpret_cast<PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC>(eglGetProcAddress("glEGLImageTargetRenderbufferStorageOES"));
++    if (!getPlatformDisplay || !createImage || !destroyImage || !imageToRenderbuffer) {
++        std::fprintf(stderr, "required EGL/GL extension entrypoint missing\n");
++        return 1;
++    }
++
++    EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
++    EGLint major = 0, minor = 0;
++    if (display == EGL_NO_DISPLAY || !eglInitialize(display, &major, &minor)) {
++        std::fprintf(stderr, "eglInitialize: 0x%x\n", eglGetError());
++        return 1;
++    }
++    eglBindAPI(EGL_OPENGL_ES_API);
++    const EGLint contextAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
++    EGLContext context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, contextAttrs);
++    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
++        std::fprintf(stderr, "create/make context: 0x%x\n", eglGetError());
++        return 1;
++    }
++
++    EGLint attrs[24] = {
++        EGL_WIDTH, width,
++        EGL_HEIGHT, height,
++        EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLint>(DRM_FORMAT_XRGB8888),
++        EGL_DMA_BUF_PLANE0_FD_EXT, fd,
++        EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
++        EGL_DMA_BUF_PLANE0_PITCH_EXT, stride,
++    };
++    int attr = 12;
++    if (withModifier) {
++        attrs[attr++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
++        attrs[attr++] = 0;
++        attrs[attr++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
++        attrs[attr++] = 0;
++    }
++    attrs[attr++] = EGL_IMAGE_PRESERVED_KHR;
++    attrs[attr++] = EGL_TRUE;
++    attrs[attr++] = EGL_NONE;
++
++    EGLImageKHR image = createImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
++    if (image == EGL_NO_IMAGE_KHR) {
++        std::fprintf(stderr, "eglCreateImageKHR: 0x%x\n", eglGetError());
++        return 1;
++    }
++    GLuint rbo = 0, fbo = 0;
++    glGenRenderbuffers(1, &rbo);
++    glBindRenderbuffer(GL_RENDERBUFFER, rbo);
++    imageToRenderbuffer(GL_RENDERBUFFER, image);
++    glGenFramebuffers(1, &fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
++    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    std::printf("egl=%d.%d modifier=%d framebuffer=0x%x gl_error=0x%x\n", major, minor, withModifier, status, glGetError());
++    if (status != GL_FRAMEBUFFER_COMPLETE)
++        return 1;
++
++    glViewport(0, 0, width, height);
++    glDisable(GL_SCISSOR_TEST);
++    glClearColor(1.0f, 0.25f, 0.5f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++    glFinish();
++    unsigned char gpuPixels[4 * 4 * 4] = {};
++    glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, gpuPixels);
++    std::printf("post-render gl_error=0x%x\n", glGetError());
++    dumpPixels("gpu-readback", gpuPixels, sizeof(gpuPixels));
++
++    sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
++    const int syncStart = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    mapped = static_cast<unsigned char*>(mmap(nullptr, length, PROT_READ, MAP_SHARED, fd, 0));
++    if (mapped == MAP_FAILED) {
++        std::fprintf(stderr, "post-render mmap: %s\n", std::strerror(errno));
++        return 1;
++    }
++    std::printf("cpu-sync=%d errno=%d ", syncStart, syncStart < 0 ? errno : 0);
++    dumpPixels("cpu-map", mapped, length);
++    munmap(mapped, length);
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
++    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++
++    glDeleteFramebuffers(1, &fbo);
++    glDeleteRenderbuffers(1, &rbo);
++    destroyImage(display, image);
++    eglDestroyContext(display, context);
++    eglTerminate(display);
++    close(fd);
++    return 0;
++}
+diff --git a/tests/KGSLGBMProbe.cpp b/tests/KGSLGBMProbe.cpp
+new file mode 100644
+index 0000000..4fdff0c
+--- /dev/null
++++ b/tests/KGSLGBMProbe.cpp
+@@ -0,0 +1,45 @@
++#include <fcntl.h>
++#include <gbm.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++
++int main() {
++    const int fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        std::fprintf(stderr, "open: %s\n", std::strerror(errno));
++        return 1;
++    }
++
++    gbm_device* device = gbm_create_device(fd);
++    if (!device) {
++        std::fprintf(stderr, "gbm_create_device failed: %s\n", std::strerror(errno));
++        close(fd);
++        return 2;
++    }
++
++    std::printf("backend=%s format_xrgb=%d format_argb=%d\n", gbm_device_get_backend_name(device),
++                gbm_device_is_format_supported(device, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING),
++                gbm_device_is_format_supported(device, GBM_FORMAT_ARGB8888, GBM_BO_USE_RENDERING));
++
++    gbm_bo* bo = gbm_bo_create(device, 256, 256, GBM_FORMAT_ARGB8888,
++                               GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
++    if (!bo) {
++        std::fprintf(stderr, "gbm_bo_create failed: %s\n", std::strerror(errno));
++        gbm_device_destroy(device);
++        close(fd);
++        return 3;
++    }
++
++    const int dmafd = gbm_bo_get_fd(bo);
++    std::printf("bo=%p stride=%u modifier=0x%016llx dmafd=%d\n", static_cast<void*>(bo),
++                gbm_bo_get_stride(bo), static_cast<unsigned long long>(gbm_bo_get_modifier(bo)), dmafd);
++    if (dmafd >= 0)
++        close(dmafd);
++    gbm_bo_destroy(bo);
++    gbm_device_destroy(device);
++    close(fd);
++    return 0;
++}
+diff --git a/tests/KGSLGLExportProbe.cpp b/tests/KGSLGLExportProbe.cpp
+new file mode 100644
+index 0000000..4c427f4
+--- /dev/null
++++ b/tests/KGSLGLExportProbe.cpp
+@@ -0,0 +1,73 @@
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl3.h>
++#include <drm_fourcc.h>
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstring>
++
++static void dump(const char* label, const unsigned char* p, size_t n) {
++    size_t nonzero = 0;
++    unsigned long long sum = 0;
++    for (size_t i = 0; i < n; ++i) { nonzero += p[i] != 0; sum += p[i]; }
++    std::printf("%s nonzero=%zu/%zu sum=%llu first=%02x,%02x,%02x,%02x\n", label, nonzero, n, sum, p[0], p[1], p[2], p[3]);
++}
++
++int main() {
++    constexpr int width = 64, height = 64;
++    auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
++    auto createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++    auto destroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
++    auto queryExport = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC>(eglGetProcAddress("eglExportDMABUFImageQueryMESA"));
++    auto exportImage = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEMESAPROC>(eglGetProcAddress("eglExportDMABUFImageMESA"));
++    EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
++    EGLint major = 0, minor = 0;
++    if (display == EGL_NO_DISPLAY || !eglInitialize(display, &major, &minor)) { std::fprintf(stderr, "eglInitialize: 0x%x\n", eglGetError()); return 1; }
++    const char* extensions = eglQueryString(display, EGL_EXTENSIONS);
++    std::printf("egl=%d.%d export_ext=%d texture_image_ext=%d\n", major, minor,
++        extensions && std::strstr(extensions, "EGL_MESA_image_dma_buf_export"),
++        extensions && std::strstr(extensions, "EGL_KHR_gl_texture_2D_image"));
++    if (!createImage || !destroyImage || !queryExport || !exportImage) { std::fprintf(stderr, "export entrypoint missing\n"); return 1; }
++    eglBindAPI(EGL_OPENGL_ES_API);
++    const EGLint contextAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
++    EGLContext context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, contextAttrs);
++    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) { std::fprintf(stderr, "context: 0x%x\n", eglGetError()); return 1; }
++
++    GLuint texture = 0, fbo = 0;
++    glGenTextures(1, &texture); glBindTexture(GL_TEXTURE_2D, texture);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++    std::printf("framebuffer=0x%x gl_error=0x%x\n", glCheckFramebufferStatus(GL_FRAMEBUFFER), glGetError());
++    glViewport(0, 0, width, height); glClearColor(1.0f, 0.25f, 0.5f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); glFinish();
++    unsigned char pixels[64] = {}; glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, pixels); dump("gpu-readback", pixels, sizeof(pixels));
++
++    const EGLint imageAttrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
++    EGLImageKHR image = createImage(display, context, EGL_GL_TEXTURE_2D_KHR, reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(texture)), imageAttrs);
++    if (image == EGL_NO_IMAGE_KHR) { std::fprintf(stderr, "texture eglCreateImageKHR: 0x%x\n", eglGetError()); return 1; }
++    int fourcc = 0, planes = 0;
++    EGLuint64KHR modifier = DRM_FORMAT_MOD_INVALID;
++    if (!queryExport(display, image, &fourcc, &planes, &modifier)) { std::fprintf(stderr, "query export: 0x%x\n", eglGetError()); return 1; }
++    int fds[4] = {-1, -1, -1, -1}; EGLint strides[4] = {}; EGLint offsets[4] = {};
++    if (!exportImage(display, image, fds, strides, offsets)) { std::fprintf(stderr, "export: 0x%x\n", eglGetError()); return 1; }
++    std::printf("export fourcc=0x%x planes=%d modifier=0x%llx fd=%d stride=%d offset=%d\n", fourcc, planes,
++        (unsigned long long)modifier, fds[0], strides[0], offsets[0]);
++
++    const size_t length = static_cast<size_t>(offsets[0]) + static_cast<size_t>(strides[0]) * height;
++    dma_buf_sync sync{.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
++    int syncResult = ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
++    auto* mapped = static_cast<unsigned char*>(mmap(nullptr, length, PROT_READ, MAP_SHARED, fds[0], 0));
++    std::printf("cpu-map=%p sync=%d ", mapped, syncResult);
++    if (mapped != MAP_FAILED) { dump("cpu-visible", mapped + offsets[0], static_cast<size_t>(strides[0]) * height); munmap(mapped, length); }
++    else std::printf("mmap-failed\n");
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ; ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
++
++    for (int i = 0; i < planes; ++i) if (fds[i] >= 0) close(fds[i]);
++    destroyImage(display, image); glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &texture);
++    eglDestroyContext(display, context); eglTerminate(display);
++    return 0;
++}
+diff --git a/tests/KGSLGLExportWaylandProbe.cpp b/tests/KGSLGLExportWaylandProbe.cpp
+new file mode 100644
+index 0000000..da1947f
+--- /dev/null
++++ b/tests/KGSLGLExportWaylandProbe.cpp
+@@ -0,0 +1,119 @@
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl3.h>
++#include <drm_fourcc.h>
++#include <wayland-client.h>
++#include "linux-dmabuf-client.h"
++#include "xdg-shell-client.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unistd.h>
++
++struct State {
++    wl_display* display = nullptr;
++    wl_compositor* compositor = nullptr;
++    xdg_wm_base* wmBase = nullptr;
++    zwp_linux_dmabuf_v1* dmabuf = nullptr;
++    wl_surface* surface = nullptr;
++    xdg_surface* xdgSurface = nullptr;
++    xdg_toplevel* toplevel = nullptr;
++    wl_buffer* buffer = nullptr;
++    bool configured = false;
++};
++
++static void registryGlobal(void* data, wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
++    auto* s = static_cast<State*>(data);
++    if (std::strcmp(interface, wl_compositor_interface.name) == 0)
++        s->compositor = static_cast<wl_compositor*>(wl_registry_bind(registry, name, &wl_compositor_interface, version < 5 ? version : 5));
++    else if (std::strcmp(interface, xdg_wm_base_interface.name) == 0)
++        s->wmBase = static_cast<xdg_wm_base*>(wl_registry_bind(registry, name, &xdg_wm_base_interface, version < 5 ? version : 5));
++    else if (std::strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0)
++        s->dmabuf = static_cast<zwp_linux_dmabuf_v1*>(wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, version < 3 ? version : 3));
++}
++static void registryRemove(void*, wl_registry*, uint32_t) {}
++static const wl_registry_listener registryListener = {registryGlobal, registryRemove};
++static void ping(void*, xdg_wm_base* base, uint32_t serial) { xdg_wm_base_pong(base, serial); }
++static const xdg_wm_base_listener wmListener = {ping};
++static void configure(void* data, xdg_surface* surface, uint32_t serial) {
++    auto* s = static_cast<State*>(data);
++    xdg_surface_ack_configure(surface, serial);
++    s->configured = true;
++    if (s->buffer) {
++        wl_surface_attach(s->surface, s->buffer, 0, 0);
++        wl_surface_damage_buffer(s->surface, 0, 0, INT32_MAX, INT32_MAX);
++        wl_surface_commit(s->surface);
++    }
++}
++static const xdg_surface_listener xdgSurfaceListener = {configure};
++static void topConfigure(void*, xdg_toplevel*, int32_t, int32_t, wl_array*) {}
++static void topClose(void*, xdg_toplevel*) {}
++static void topBounds(void*, xdg_toplevel*, int32_t, int32_t) {}
++static void topCapabilities(void*, xdg_toplevel*, wl_array*) {}
++static const xdg_toplevel_listener topListener = {topConfigure, topClose, topBounds, topCapabilities};
++
++int main() {
++    constexpr int width = 1920, height = 1449;
++    State state;
++    state.display = wl_display_connect(nullptr);
++    if (!state.display) { std::fprintf(stderr, "wl_display_connect failed\n"); return 1; }
++    wl_registry* registry = wl_display_get_registry(state.display);
++    wl_registry_add_listener(registry, &registryListener, &state);
++    wl_display_roundtrip(state.display);
++    if (!state.compositor || !state.wmBase || !state.dmabuf) { std::fprintf(stderr, "missing Wayland globals\n"); return 1; }
++    xdg_wm_base_add_listener(state.wmBase, &wmListener, &state);
++
++    auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
++    auto createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++    auto queryExport = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC>(eglGetProcAddress("eglExportDMABUFImageQueryMESA"));
++    auto exportImage = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEMESAPROC>(eglGetProcAddress("eglExportDMABUFImageMESA"));
++    EGLDisplay eglDisplay = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
++    EGLint major = 0, minor = 0;
++    if (eglDisplay == EGL_NO_DISPLAY || !eglInitialize(eglDisplay, &major, &minor)) { std::fprintf(stderr, "eglInitialize: 0x%x\n", eglGetError()); return 1; }
++    eglBindAPI(EGL_OPENGL_ES_API);
++    const EGLint contextAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
++    EGLContext context = eglCreateContext(eglDisplay, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, contextAttrs);
++    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) { std::fprintf(stderr, "context: 0x%x\n", eglGetError()); return 1; }
++
++    GLuint texture = 0, fbo = 0;
++    glGenTextures(1, &texture); glBindTexture(GL_TEXTURE_2D, texture);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { std::fprintf(stderr, "framebuffer incomplete\n"); return 1; }
++    glViewport(0, 0, width, height);
++    glClearColor(0.8f, 0.05f, 0.35f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(width / 4, height / 4, width / 2, height / 2);
++    glClearColor(0.05f, 0.8f, 0.3f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
++    glDisable(GL_SCISSOR_TEST); glFinish();
++
++    const EGLint imageAttrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
++    EGLImageKHR image = createImage(eglDisplay, context, EGL_GL_TEXTURE_2D_KHR, reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(texture)), imageAttrs);
++    if (image == EGL_NO_IMAGE_KHR) { std::fprintf(stderr, "eglCreateImage: 0x%x\n", eglGetError()); return 1; }
++    int fourcc = 0, planes = 0; EGLuint64KHR modifier = DRM_FORMAT_MOD_INVALID;
++    if (!queryExport(eglDisplay, image, &fourcc, &planes, &modifier) || planes != 1) { std::fprintf(stderr, "query export: 0x%x planes=%d\n", eglGetError(), planes); return 1; }
++    int fds[4] = {-1, -1, -1, -1}; EGLint strides[4] = {}, offsets[4] = {};
++    if (!exportImage(eglDisplay, image, fds, strides, offsets)) { std::fprintf(stderr, "export: 0x%x\n", eglGetError()); return 1; }
++    std::printf("export fourcc=0x%x modifier=0x%llx stride=%d offset=%d\n", fourcc, (unsigned long long)modifier, strides[0], offsets[0]);
++
++    zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(state.dmabuf);
++    zwp_linux_buffer_params_v1_add(params, fds[0], 0, offsets[0], strides[0], static_cast<uint32_t>(modifier >> 32), static_cast<uint32_t>(modifier));
++    state.buffer = zwp_linux_buffer_params_v1_create_immed(params, width, height, static_cast<uint32_t>(fourcc), 0);
++    zwp_linux_buffer_params_v1_destroy(params);
++    state.surface = wl_compositor_create_surface(state.compositor);
++    state.xdgSurface = xdg_wm_base_get_xdg_surface(state.wmBase, state.surface);
++    xdg_surface_add_listener(state.xdgSurface, &xdgSurfaceListener, &state);
++    state.toplevel = xdg_surface_get_toplevel(state.xdgSurface);
++    xdg_toplevel_add_listener(state.toplevel, &topListener, &state);
++    xdg_toplevel_set_title(state.toplevel, "KGSL zero-copy export probe");
++    xdg_toplevel_set_fullscreen(state.toplevel, nullptr);
++    wl_surface_commit(state.surface);
++    wl_display_flush(state.display);
++    for (int i = 0; i < 500 && wl_display_dispatch(state.display) >= 0; ++i) {
++        if (state.configured && i > 100) break;
++    }
++    sleep(8);
++    return 0;
++}
+diff --git a/tests/KGSLGLFormatExportProbe.cpp b/tests/KGSLGLFormatExportProbe.cpp
+new file mode 100644
+index 0000000..cf3f5d2
+--- /dev/null
++++ b/tests/KGSLGLFormatExportProbe.cpp
+@@ -0,0 +1,80 @@
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl3.h>
++#include <drm_fourcc.h>
++#include <hyprgraphics/egl/Egl.hpp>
++
++#include <array>
++#include <cstdlib>
++#include <cstdio>
++#include <cstdint>
++#include <unistd.h>
++
++using namespace Hyprgraphics::Egl;
++
++int main(int argc, char** argv) {
++    const int width  = argc > 1 ? std::atoi(argv[1]) : 1448;
++    const int height = argc > 2 ? std::atoi(argv[2]) : 1920;
++    auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
++    auto createImage        = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++    auto destroyImage       = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
++    auto queryExport        = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC>(eglGetProcAddress("eglExportDMABUFImageQueryMESA"));
++    auto exportImage        = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEMESAPROC>(eglGetProcAddress("eglExportDMABUFImageMESA"));
++
++    EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
++    EGLint major = 0, minor = 0;
++    if (display == EGL_NO_DISPLAY || !eglInitialize(display, &major, &minor))
++        return 1;
++    eglBindAPI(EGL_OPENGL_ES_API);
++    const EGLint contextAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
++    EGLContext context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, contextAttrs);
++    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context))
++        return 2;
++
++    constexpr std::array<uint32_t, 4> formats = {
++        DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888,
++    };
++
++    for (const auto drmFormat : formats) {
++        const auto* format = getPixelFormatFromDRM(drmFormat);
++        if (!format) {
++            std::printf("drm=0x%08x missing\n", drmFormat);
++            continue;
++        }
++
++        GLuint texture = 0;
++        glGenTextures(1, &texture);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexImage2D(GL_TEXTURE_2D, 0, format->glInternalFormat ? format->glInternalFormat : format->glFormat,
++                     width, height, 0, format->glFormat, format->glType, nullptr);
++        const GLenum allocError = glGetError();
++
++        const EGLint imageAttrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
++        EGLImageKHR image = createImage(display, context, EGL_GL_TEXTURE_2D_KHR,
++                                        reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(texture)), imageAttrs);
++        int fourcc = 0, planes = 0;
++        EGLuint64KHR modifier = DRM_FORMAT_MOD_INVALID;
++        EGLBoolean queried = image != EGL_NO_IMAGE_KHR && queryExport(display, image, &fourcc, &planes, &modifier);
++        int fds[4] = {-1, -1, -1, -1};
++        EGLint strides[4] = {}, offsets[4] = {};
++        EGLBoolean exported = queried && exportImage(display, image, fds, strides, offsets);
++
++        std::printf("size=%dx%d drm=0x%08x internal=0x%x glfmt=0x%x type=0x%x allocerr=0x%x image=%d query=%d export=%d fd=%d out=0x%08x planes=%d mod=0x%016llx stride=%d eglerr=0x%x\n",
++                    width, height, drmFormat, format->glInternalFormat, format->glFormat, format->glType, allocError,
++                    image != EGL_NO_IMAGE_KHR, queried, exported, fds[0], fourcc, planes,
++                    static_cast<unsigned long long>(modifier), strides[0], eglGetError());
++
++        for (int& fd : fds)
++            if (fd >= 0)
++                close(fd);
++        if (image != EGL_NO_IMAGE_KHR)
++            destroyImage(display, image);
++        glDeleteTextures(1, &texture);
++    }
++
++    eglDestroyContext(display, context);
++    eglTerminate(display);
++    return 0;
++}
+diff --git a/tests/KGSLVulkanEGLRenderProbe.cpp b/tests/KGSLVulkanEGLRenderProbe.cpp
+new file mode 100644
+index 0000000..d1ffb02
+--- /dev/null
++++ b/tests/KGSLVulkanEGLRenderProbe.cpp
+@@ -0,0 +1,151 @@
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl3.h>
++#include <GLES2/gl2ext.h>
++#include <vulkan/vulkan.h>
++#include <drm_fourcc.h>
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#define VK_OK(call) do { VkResult r = (call); if (r != VK_SUCCESS) { std::fprintf(stderr, "%s: %d\n", #call, r); return 1; } } while (0)
++
++static void dump(const char* label, const unsigned char* p, size_t n) {
++    size_t nonzero = 0;
++    unsigned long long sum = 0;
++    for (size_t i = 0; i < n; ++i) { nonzero += p[i] != 0; sum += p[i]; }
++    std::printf("%s nonzero=%zu/%zu sum=%llu first=%02x,%02x,%02x,%02x\n", label, nonzero, n, sum, p[0], p[1], p[2], p[3]);
++}
++
++int main(int argc, char** argv) {
++    constexpr uint32_t width = 64, height = 64;
++    const bool withModifier = argc > 1 && std::strcmp(argv[1], "modifier") == 0;
++
++    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.pApplicationName = "kgsl-vulkan-egl-render-probe";
++    app.apiVersion = VK_API_VERSION_1_1;
++    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    ici.pApplicationInfo = &app;
++    VkInstance instance = VK_NULL_HANDLE;
++    VK_OK(vkCreateInstance(&ici, nullptr, &instance));
++    uint32_t physicalCount = 0;
++    VK_OK(vkEnumeratePhysicalDevices(instance, &physicalCount, nullptr));
++    std::vector<VkPhysicalDevice> physicals(physicalCount);
++    VK_OK(vkEnumeratePhysicalDevices(instance, &physicalCount, physicals.data()));
++    if (physicals.empty()) return 2;
++    VkPhysicalDevice physical = physicals[0];
++    uint32_t familyCount = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
++    std::vector<VkQueueFamilyProperties> families(familyCount);
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
++    uint32_t family = UINT32_MAX;
++    for (uint32_t i = 0; i < familyCount; ++i) if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { family = i; break; }
++    if (family == UINT32_MAX) return 3;
++    float priority = 1.0f;
++    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &priority;
++    const char* extensions[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
++    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
++    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = extensions;
++    VkDevice device = VK_NULL_HANDLE;
++    VK_OK(vkCreateDevice(physical, &dci, nullptr, &device));
++
++    VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    imageInfo.pNext = &external;
++    imageInfo.imageType = VK_IMAGE_TYPE_2D;
++    imageInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
++    imageInfo.extent = {width, height, 1};
++    imageInfo.mipLevels = 1; imageInfo.arrayLayers = 1; imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
++    imageInfo.tiling = VK_IMAGE_TILING_LINEAR;
++    imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    VkImage vkImage = VK_NULL_HANDLE;
++    VK_OK(vkCreateImage(device, &imageInfo, nullptr, &vkImage));
++    VkMemoryRequirements requirements{};
++    vkGetImageMemoryRequirements(device, vkImage, &requirements);
++    VkPhysicalDeviceMemoryProperties memoryProperties{};
++    vkGetPhysicalDeviceMemoryProperties(physical, &memoryProperties);
++    uint32_t memoryType = UINT32_MAX;
++    for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i)
++        if ((requirements.memoryTypeBits & (1U << i)) && (memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { memoryType = i; break; }
++    if (memoryType == UINT32_MAX) for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i)
++        if (requirements.memoryTypeBits & (1U << i)) { memoryType = i; break; }
++    if (memoryType == UINT32_MAX) return 4;
++    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO}; dedicated.image = vkImage;
++    VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
++    exportInfo.pNext = &dedicated; exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    allocation.pNext = &exportInfo; allocation.allocationSize = requirements.size; allocation.memoryTypeIndex = memoryType;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VK_OK(vkAllocateMemory(device, &allocation, nullptr, &memory));
++    VK_OK(vkBindImageMemory(device, vkImage, memory, 0));
++    VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++    VkSubresourceLayout layout{};
++    vkGetImageSubresourceLayout(device, vkImage, &subresource, &layout);
++    auto getMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR"));
++    VkMemoryGetFdInfoKHR fdInfo{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
++    fdInfo.memory = memory; fdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    int fd = -1;
++    VK_OK(getMemoryFd(device, &fdInfo, &fd));
++    std::printf("vulkan allocation=%llu offset=%llu rowPitch=%llu fd=%d\n",
++        (unsigned long long)requirements.size, (unsigned long long)layout.offset, (unsigned long long)layout.rowPitch, fd);
++
++    auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
++    auto createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++    auto destroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
++    auto imageToRenderbuffer = reinterpret_cast<PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC>(eglGetProcAddress("glEGLImageTargetRenderbufferStorageOES"));
++    EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
++    EGLint major = 0, minor = 0;
++    if (display == EGL_NO_DISPLAY || !eglInitialize(display, &major, &minor)) { std::fprintf(stderr, "eglInitialize: 0x%x\n", eglGetError()); return 1; }
++    eglBindAPI(EGL_OPENGL_ES_API);
++    const EGLint contextAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
++    EGLContext context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, contextAttrs);
++    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) { std::fprintf(stderr, "context: 0x%x\n", eglGetError()); return 1; }
++    EGLint attrs[24] = {
++        EGL_WIDTH, (EGLint)width, EGL_HEIGHT, (EGLint)height,
++        EGL_LINUX_DRM_FOURCC_EXT, (EGLint)DRM_FORMAT_XRGB8888,
++        EGL_DMA_BUF_PLANE0_FD_EXT, fd,
++        EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)layout.offset,
++        EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)layout.rowPitch,
++    };
++    int attr = 12;
++    if (withModifier) {
++        attrs[attr++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; attrs[attr++] = 0;
++        attrs[attr++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; attrs[attr++] = 0;
++    }
++    attrs[attr++] = EGL_IMAGE_PRESERVED_KHR; attrs[attr++] = EGL_TRUE; attrs[attr++] = EGL_NONE;
++    EGLImageKHR eglImage = createImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
++    if (eglImage == EGL_NO_IMAGE_KHR) { std::fprintf(stderr, "eglCreateImageKHR: 0x%x\n", eglGetError()); return 1; }
++    GLuint rbo = 0, fbo = 0;
++    glGenRenderbuffers(1, &rbo); glBindRenderbuffer(GL_RENDERBUFFER, rbo); imageToRenderbuffer(GL_RENDERBUFFER, eglImage);
++    glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo); glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
++    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    std::printf("egl=%d.%d modifier=%d framebuffer=0x%x gl_error=0x%x\n", major, minor, withModifier, status, glGetError());
++    if (status != GL_FRAMEBUFFER_COMPLETE) return 1;
++    glViewport(0, 0, width, height); glClearColor(1.0f, 0.25f, 0.5f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); glFinish();
++    unsigned char pixels[64] = {};
++    glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++    std::printf("post-render gl_error=0x%x\n", glGetError()); dump("gpu-readback", pixels, sizeof(pixels));
++
++    dma_buf_sync sync{.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
++    int syncResult = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    auto* mapped = static_cast<unsigned char*>(mmap(nullptr, requirements.size, PROT_READ, MAP_SHARED, fd, 0));
++    std::printf("cpu-map=%p sync=%d ", mapped, syncResult);
++    if (mapped != MAP_FAILED) { dump("cpu-visible", mapped, requirements.size); munmap(mapped, requirements.size); }
++    else std::printf("mmap-failed\n");
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ; ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++
++    glDeleteFramebuffers(1, &fbo); glDeleteRenderbuffers(1, &rbo); destroyImage(display, eglImage);
++    eglDestroyContext(display, context); eglTerminate(display); close(fd);
++    vkDestroyImage(device, vkImage, nullptr); vkFreeMemory(device, memory, nullptr); vkDestroyDevice(device, nullptr); vkDestroyInstance(instance, nullptr);
++    return 0;
++}
+diff --git a/tests/KGSLVulkanExportProbe.cpp b/tests/KGSLVulkanExportProbe.cpp
+new file mode 100644
+index 0000000..3fe13d2
+--- /dev/null
++++ b/tests/KGSLVulkanExportProbe.cpp
+@@ -0,0 +1,153 @@
++#include <vulkan/vulkan.h>
++
++#include <drm_fourcc.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <vector>
++
++#define VK_CHECK(call)                                                                                                                                        \
++    do {                                                                                                                                                      \
++        const VkResult result = (call);                                                                                                                       \
++        if (result != VK_SUCCESS) {                                                                                                                           \
++            std::fprintf(stderr, "%s failed: %d\n", #call, result);                                                                                         \
++            return 1;                                                                                                                                         \
++        }                                                                                                                                                     \
++    } while (0)
++
++int main() {
++    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.pApplicationName = "kgsl-vulkan-export-probe";
++    app.apiVersion       = VK_API_VERSION_1_1;
++    VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    instanceInfo.pApplicationInfo = &app;
++    VkInstance instance = VK_NULL_HANDLE;
++    VK_CHECK(vkCreateInstance(&instanceInfo, nullptr, &instance));
++
++    uint32_t physicalCount = 0;
++    VK_CHECK(vkEnumeratePhysicalDevices(instance, &physicalCount, nullptr));
++    if (!physicalCount)
++        return 2;
++    std::vector<VkPhysicalDevice> physicals(physicalCount);
++    VK_CHECK(vkEnumeratePhysicalDevices(instance, &physicalCount, physicals.data()));
++    const VkPhysicalDevice physical = physicals[0];
++
++    uint32_t familyCount = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
++    std::vector<VkQueueFamilyProperties> families(familyCount);
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
++    uint32_t family = UINT32_MAX;
++    for (uint32_t i = 0; i < familyCount; ++i) {
++        if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
++            family = i;
++            break;
++        }
++    }
++    if (family == UINT32_MAX)
++        return 3;
++
++    float priority = 1.F;
++    VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    queueInfo.queueFamilyIndex = family;
++    queueInfo.queueCount       = 1;
++    queueInfo.pQueuePriorities = &priority;
++    const char* extensions[]   = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
++    VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++    deviceInfo.queueCreateInfoCount    = 1;
++    deviceInfo.pQueueCreateInfos       = &queueInfo;
++    deviceInfo.enabledExtensionCount   = 1;
++    deviceInfo.ppEnabledExtensionNames = extensions;
++    VkDevice device = VK_NULL_HANDLE;
++    VK_CHECK(vkCreateDevice(physical, &deviceInfo, nullptr, &device));
++
++    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    VkPhysicalDeviceExternalImageFormatInfo externalFormat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
++    externalFormat.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkPhysicalDeviceImageFormatInfo2 formatInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
++    formatInfo.pNext = &externalFormat;
++    formatInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
++    formatInfo.type = VK_IMAGE_TYPE_2D;
++    formatInfo.tiling = VK_IMAGE_TILING_LINEAR;
++    formatInfo.usage = usage;
++    VkExternalImageFormatProperties externalProperties{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
++    VkImageFormatProperties2 formatProperties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
++    formatProperties.pNext = &externalProperties;
++    VK_CHECK(vkGetPhysicalDeviceImageFormatProperties2(physical, &formatInfo, &formatProperties));
++    std::printf("external_features=0x%x compatible=0x%x\n", externalProperties.externalMemoryProperties.externalMemoryFeatures,
++                externalProperties.externalMemoryProperties.compatibleHandleTypes);
++
++    VkExternalMemoryImageCreateInfo externalImage{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++    externalImage.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    imageInfo.pNext       = &externalImage;
++    imageInfo.imageType   = VK_IMAGE_TYPE_2D;
++    imageInfo.format      = VK_FORMAT_B8G8R8A8_UNORM;
++    imageInfo.extent      = {1920, 1200, 1};
++    imageInfo.mipLevels   = 1;
++    imageInfo.arrayLayers = 1;
++    imageInfo.samples     = VK_SAMPLE_COUNT_1_BIT;
++    imageInfo.tiling      = VK_IMAGE_TILING_LINEAR;
++    imageInfo.usage       = usage;
++    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    VkImage image = VK_NULL_HANDLE;
++    VK_CHECK(vkCreateImage(device, &imageInfo, nullptr, &image));
++
++    VkMemoryRequirements requirements{};
++    vkGetImageMemoryRequirements(device, image, &requirements);
++    VkPhysicalDeviceMemoryProperties memories{};
++    vkGetPhysicalDeviceMemoryProperties(physical, &memories);
++    uint32_t memoryType = UINT32_MAX;
++    for (uint32_t i = 0; i < memories.memoryTypeCount; ++i) {
++        if ((requirements.memoryTypeBits & (1U << i)) && (memories.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
++            memoryType = i;
++            break;
++        }
++    }
++    if (memoryType == UINT32_MAX) {
++        for (uint32_t i = 0; i < memories.memoryTypeCount; ++i) {
++            if (requirements.memoryTypeBits & (1U << i)) {
++                memoryType = i;
++                break;
++            }
++        }
++    }
++    if (memoryType == UINT32_MAX)
++        return 4;
++
++    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++    dedicated.image = image;
++    VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
++    exportInfo.pNext = &dedicated;
++    exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    allocation.pNext = &exportInfo;
++    allocation.allocationSize = requirements.size;
++    allocation.memoryTypeIndex = memoryType;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VK_CHECK(vkAllocateMemory(device, &allocation, nullptr, &memory));
++    VK_CHECK(vkBindImageMemory(device, image, memory, 0));
++
++    VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++    VkSubresourceLayout layout{};
++    vkGetImageSubresourceLayout(device, image, &subresource, &layout);
++    auto getMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR"));
++    if (!getMemoryFd)
++        return 5;
++    VkMemoryGetFdInfoKHR fdInfo{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
++    fdInfo.memory = memory;
++    fdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    int fd = -1;
++    VK_CHECK(getMemoryFd(device, &fdInfo, &fd));
++    std::printf("drm=0x%x allocation=%llu offset=%llu size=%llu rowPitch=%llu fd=%d\n", DRM_FORMAT_XRGB8888,
++                static_cast<unsigned long long>(requirements.size), static_cast<unsigned long long>(layout.offset),
++                static_cast<unsigned long long>(layout.size), static_cast<unsigned long long>(layout.rowPitch), fd);
++
++    close(fd);
++    vkDestroyImage(device, image, nullptr);
++    vkFreeMemory(device, memory, nullptr);
++    vkDestroyDevice(device, nullptr);
++    vkDestroyInstance(instance, nullptr);
++    return 0;
++}
+diff --git a/tests/Output.cpp b/tests/Output.cpp
+new file mode 100644
+index 0000000..3754fdf
+--- /dev/null
++++ b/tests/Output.cpp
+@@ -0,0 +1,62 @@
++#include <aquamarine/output/Output.hpp>
++#include <aquamarine/backend/Backend.hpp>
++#include <hyprutils/memory/SharedPtr.hpp>
++#include "OutputTiming.hpp"
++#include "shared.hpp"
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++
++class CTestOutput : public IOutput {
++  public:
++    virtual bool commit() {
++        return false;
++    }
++
++    virtual bool test() {
++        return false;
++    }
++
++    virtual CSharedPointer<IBackendImplementation> getBackend() {
++        return nullptr;
++    }
++
++    virtual std::vector<SDRMFormat> getRenderFormats() {
++        return {};
++    }
++
++    virtual bool pendingPageFlip() {
++        return false;
++    }
++
++    virtual bool pendingIdleFrame() {
++        return false;
++    }
++};
++
++int main() {
++    int         ret = 0;
++    CTestOutput output;
++
++    EXPECT(output.hasCursorPlane(), false);
++    EXPECT(output.nextVBlank().has_value(), false);
++
++    using namespace std::chrono_literals;
++
++    const auto NEXT = OutputTiming::predictNextVBlank(100ns, 150ns, 100ns);
++    EXPECT(NEXT.has_value(), true);
++    EXPECT(NEXT->count(), 200);
++
++    EXPECT(OutputTiming::predictNextVBlank(100ns, 200ns, 100ns).has_value(), false);
++    EXPECT(OutputTiming::predictNextVBlank(201ns, 200ns, 100ns).has_value(), false);
++    EXPECT(OutputTiming::predictNextVBlank(100ns, 150ns, 0ns).has_value(), false);
++    EXPECT(OutputTiming::predictNextVBlank(std::chrono::nanoseconds::max() - 50ns, std::chrono::nanoseconds::max() - 25ns, 100ns).has_value(), false);
++
++    const auto STEADY_EPOCH = std::chrono::steady_clock::time_point{};
++    const auto CONVERTED    = OutputTiming::toSteadyClock(200ns, 150ns, STEADY_EPOCH + 100ns, STEADY_EPOCH + 110ns);
++    EXPECT(CONVERTED.has_value(), true);
++    EXPECT(CONVERTED->time_since_epoch().count(), 155);
++    EXPECT(OutputTiming::toSteadyClock(160ns, 150ns, STEADY_EPOCH + 100ns, STEADY_EPOCH + 120ns).has_value(), false);
++
++    return ret;
++}
